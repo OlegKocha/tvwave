@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Targeted EPG/portable backup QA; emulator and synthetic data only."""
 from pathlib import Path
+from scoped_documents import stage_document
 import argparse,subprocess,json,gzip,hashlib,struct
 p=argparse.ArgumentParser();p.add_argument('--output',required=True);p.add_argument('--flow',choices=['all','management','assignment','backup','maintenance','merged-guide'],default='all');a=p.parse_args()
 project=Path(__file__).resolve().parents[1];root=project.parents[2];out=Path(a.output).resolve();out.mkdir(parents=True,exist_ok=True)
@@ -37,7 +38,6 @@ if a.flow=='assignment':
  native('seedManagement');flow('assignment');native('assertAssignmentAndOffset')
 if a.flow in ['all','backup']:
  native('seedMultipleForBackup')
- shell('shell','appops','set','--uid','tv.tvwave.app.debug','MANAGE_EXTERNAL_STORAGE','allow')
  shell('shell','mkdir','-p','/sdcard/Download/TVWave')
  before=set(shell('shell','ls','/sdcard/Download/TVWave').stdout.decode().splitlines())
  flow('export','backup-export.yaml')
@@ -57,14 +57,12 @@ if a.flow in ['all','backup']:
  assert not any(k in config for k in ['epgBackup','programmes','epgCache','recentQueries','searchHistory']) and len(content)<10000
  assert 'Описание передачи' not in json.dumps(config,ensure_ascii=False)
  broken=bytearray(content);broken[-1]^=1;damaged=out/'qa-corrupt.tvwavebackup';damaged.write_bytes(broken)
- shell('shell','mkdir','-p','/sdcard/Download/TVWave-QA')
- shell('push',str(damaged),'/sdcard/Download/TVWave-QA/00-corrupt.tvwb')
- shell('push',str(backup),'/sdcard/Download/TVWave-QA/01-valid.tvwb')
  (out/'backup-check.json').write_text(json.dumps({'bytes':len(content),'playlists':3,'epgSources':3,'fontPercent':85,'programmeCache':False,'checksumValid':True,'playlistAssignments':1,'channelOffsets':2,'manualBindings':1},indent=2))
- # Real reinstall. The exported file stays in shared Downloads; no staging/copy into app-private storage.
+ # Reinstall, then select a document from the separate test provider using a temporary URI grant.
  shell('uninstall','tv.tvwave.app.debug');shell('install',str(project/'app/build/outputs/apk/debug/app-debug.apk'))
  shell('install','-r',str(project/'app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk'))
  assert name in shell('shell','ls','/sdcard/Download/TVWave').stdout.decode()
- shell('shell','appops','set','--uid','tv.tvwave.app.debug','MANAGE_EXTERNAL_STORAGE','allow')
+ stage_document(adb,'00-corrupt.tvwb',damaged.read_bytes())
+ stage_document(adb,'01-valid.tvwb',backup.read_bytes())
  flow('restore-empty',env={'BACKUP_NAME':'01-valid.tvwb'});native('assertRestoredConfiguration');flow('restore-use')
 print('Targeted EPG/backup tests passed',flush=True)

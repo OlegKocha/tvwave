@@ -1,0 +1,15 @@
+appId: tv.tvwave.app.debug
+---
+- tapOn:
+    id: restore
+- tapOn:
+    id: "backup-file:.*"
+    index: 0
+- extendedWaitUntil:
+    visible:
+      id: restore-apply
+    timeout: 15000
+- assertVisible: '.*Каналов: 16.*'
+- pressKey: back
+- assertVisible:
+    id: document-picker

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 from pathlib import Path
+from scoped_documents import stage_document
 import argparse,subprocess,json,urllib.request,gzip,hashlib,struct,base64
 p=argparse.ArgumentParser();p.add_argument('--output',required=True);p.add_argument('--flow',default='all');p.add_argument('--font',type=int,default=100);args=p.parse_args()
 project=Path(__file__).resolve().parents[1];root=project.parents[2];out=Path(args.output).resolve();out.mkdir(parents=True,exist_ok=True)
@@ -15,11 +16,9 @@ for flow in ['playlists','settings','epg-mapping','channels','files','restore']:
  if args.flow not in ['all',flow]:continue
  shell('shell','am','force-stop','tv.tvwave.app.debug')
  r=shell('shell','am','instrument','-w','-e','class','tv.tvwave.app.TvNavigationTest#seedForMaestro','-e','rich','true','-e','font','60' if flow=='restore' else str(args.font),'tv.tvwave.app.debug.test/androidx.test.runner.AndroidJUnitRunner');assert b'OK (1 test)' in r.stdout
- if flow in ['files','restore']:
-  shell('shell','appops','set','--uid','tv.tvwave.app.debug','MANAGE_EXTERNAL_STORAGE','allow')
  if flow=='files':
   for name,data in [('qa-bad.m3u8',b'invalid'),('qa-good.m3u8',urllib.request.urlopen('http://127.0.0.1:8765/playlist.m3u8').read())]:
-   f=out/name;f.write_bytes(data);shell('push',str(f),'/sdcard/Download/'+name)
+   stage_document(adb,name,data)
  if flow=='restore':
   shell('shell','mkdir','-p','/sdcard/Download/TVWave')
   before=set(shell('shell','ls','/sdcard/Download/TVWave').stdout.decode().splitlines())
@@ -40,8 +39,7 @@ for flow in ['playlists','settings','epg-mapping','channels','files','restore']:
   # can otherwise break every subsequent group after this reinstall scenario.
   subprocess.run(adb+['uninstall','tv.tvwave.app.debug.test'],capture_output=True)
   shell('install',str(project/'app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk'))
-  shell('shell','appops','set','--uid','tv.tvwave.app.debug','MANAGE_EXTERNAL_STORAGE','allow')
-  shell('push',str(backup),'/sdcard/Download/qa-export.tvwavebackup')
+  stage_document(adb,'qa-export.tvwavebackup',backup.read_bytes())
  ok=run('extended/'+flow+'.yaml',flow)
  if flow=='channels' and ok:
   shell('shell','input','keyevent','--longpress','23')

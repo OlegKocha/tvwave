@@ -26,7 +26,17 @@ class PhoneLink(private val address:InetAddress,private val receive:(String)->Un
     val remainingSeconds get()=((deadline-SystemClock.elapsedRealtime())/1000).coerceAtLeast(0)
     fun start(){thread(name="phone-link",isDaemon=true){
         try{while(!closed&&remainingSeconds>0){
-            try{server.accept().use{socket->client=socket;socket.soTimeout=3000;handle(socket);client=null}}
+            try {
+                server.accept().use { socket ->
+                    client = socket
+                    try {
+                        if (!closed) {
+                            socket.soTimeout = 3000
+                            handle(socket)
+                        }
+                    } finally { client = null }
+                }
+            }
             catch(_:Exception){if(closed)break}
         }}finally{close()}
     }}
@@ -55,7 +65,7 @@ class PhoneLink(private val address:InetAddress,private val receive:(String)->Un
         close();receive(value)
     }
     private fun html(value:String)=value.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;").replace("\"","&quot;").replace("'","&#39;")
-    private fun page(message:String,form:Boolean=false)="""<!doctype html><html lang="${html(L10n.language)}"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TV Wave</title><style>${T.phoneStyle}</style><h1>${html(tr("phone_title"))}</h1><p>${html(message)}</p>${if(form)"""<form method="post"><label for="url">${html(tr("phone_url_label"))}</label><input id="url" name="url" type="url" maxlength="8192" required placeholder="https://…" autocomplete="off" autofocus><button>${html(tr("phone_send"))}</button></form><p>${html(tr("phone_privacy"))}</p>"""else""}</html>"""
+    private fun page(message:String,form:Boolean=false)="""<!doctype html><html lang="${html(L10n.language)}"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TV Wave</title><style>${T.phoneStyle}</style><h1>${html(tr("phone_title"))}</h1><p>${html(message)}</p>${if(form)"""<p>${html(tr("phone_privacy"))}</p><form method="post"><label for="url">${html(tr("phone_url_label"))}</label><input id="url" name="url" type="url" maxlength="8192" required placeholder="https://…" autocomplete="off" autofocus><button>${html(tr("phone_send"))}</button></form>"""else""}</html>"""
     companion object {
         fun lanAddress(context:Context):InetAddress {
             val manager=context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager

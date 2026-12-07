@@ -1,0 +1,56 @@
+appId: tv.tvwave.app.debug
+---
+- launchApp:
+    clearState: true
+- tapOn:
+    id: "language:ru"
+- tapOn:
+    id: welcome-privacy
+- assertVisible: '.*поисковых запросов.*'
+- assertVisible:
+    id: privacy-next
+    focused: true
+- pressKey: Remote Dpad Center
+- assertVisible: '.*по HTTP в локальной сети.*'
+- pressKey: Remote Dpad Center
+- assertVisible: '.*удаления самого файла.*'
+- pressKey: Remote Dpad Center
+- assertVisible: '.*github.com/OlegKocha/tvwave/issues.*'
+- pressKey: Remote Dpad Center
+- assertVisible:
+    id: welcome-settings
+- assertVisible:
+    id: add
+    focused: true
+- pressKey: Remote Dpad Down
+- pressKey: Remote Dpad Right
+- assertVisible:
+    id: welcome-settings
+    focused: true
+- pressKey: Remote Dpad Center
+- repeat:
+    times: 12
+    while:
+      notVisible:
+        id: privacy
+        focused: true
+    commands:
+      - pressKey: Remote Dpad Down
+- assertVisible:
+    id: privacy
+    focused: true
+- pressKey: Remote Dpad Center
+- assertVisible: '.*поисковых запросов.*'
+- pressKey: back
+- assertVisible:
+    id: privacy
+- pressKey: back
+- assertVisible:
+    id: welcome-settings
+- pressKey: back
+- pressKey: back
+- assertVisible:
+    id: main-tv
+- pressKey: back
+- assertNotVisible:
+    id: guide-brand

@@ -38,14 +38,16 @@ class HudNavigationTest {
             }while(SystemClock.uptimeMillis()<deadline)
             return false
         }
-        fun focus(id:String){
+        fun focus(id:String, description:String?=null){
+            val button=By.res(id).focused(true)
+            if(description!=null)button.hasDescendant(By.desc(description))
             val deadline=SystemClock.uptimeMillis()+1500
             do {
                 if(android.os.Build.VERSION.SDK_INT>=33)instrumentation.uiAutomation.clearCache()
-                if(device.hasObject(By.res(id).focused(true)))return
+                if(device.hasObject(button))return
                 SystemClock.sleep(30)
             }while(SystemClock.uptimeMillis()<deadline)
-            fail("Expected HUD focus: $id at font $font")
+            fail("Expected HUD focus: $id (${description.orEmpty()}) at font $font")
         }
         ctx.startActivity(Intent(ctx,MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
         assertTrue(device.wait(Until.hasObject(By.res("guide")),10000))
@@ -72,8 +74,13 @@ class HudNavigationTest {
         if(android.os.Build.VERSION.SDK_INT>=33)instrumentation.uiAutomation.clearCache()
         assertTrue("HUD still visible after 1 second",visible("player-subtitles",timeout=100))
         assertTrue("HUD hides after inactivity",visible("player-subtitles",wanted=false,timeout=3500))
-        // Reopening after inactivity restores the last button, unlike returning
-        // from the channel browser, which starts at the favourite action.
-        key(KeyEvent.KEYCODE_DPAD_CENTER);focus("player-subtitles")
+        key(KeyEvent.KEYCODE_DPAD_CENTER);focus("player-pause","Пауза")
+        key(KeyEvent.KEYCODE_DPAD_CENTER)
+        focus("player-pause","Смотреть")
+        key(KeyEvent.KEYCODE_BACK)
+        assertTrue("Back hides the paused HUD",visible("player-pause",wanted=false))
+        key(KeyEvent.KEYCODE_ENTER);focus("player-pause","Смотреть")
+        key(KeyEvent.KEYCODE_DPAD_CENTER)
+        focus("player-pause","Пауза")
     }
 }

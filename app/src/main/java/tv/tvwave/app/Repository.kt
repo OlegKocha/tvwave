@@ -53,6 +53,11 @@ class Repository(context: Context) : SQLiteOpenHelper(context,"tvwave.db",null,1
     }
     @Synchronized fun schedule(channel:String,from:Long,to:Long,limit:Int=300,offsetMinutes:Int=0):List<Programme> =
         schedules.get(channel,from,to,limit,offsetMinutes){start,end,count->EpgCache.schedule(readableDatabase,channel,start,end,count,offsetMinutes)}
+    // A time grid must cover its entire interval even for channels with very short slots.
+    @Synchronized internal fun gridSchedule(channel:String,from:Long,until:Long,offset:Int):List<Programme> {
+        val cached=schedule(channel,from,until,10000,offset)
+        return if(cached.size<10000)cached else EpgCache.readSchedule(readableDatabase,channel,from,until,-1,offset)
+    }
     @Synchronized fun maintain(state:AppState,now:Long=System.currentTimeMillis(),compact:Boolean=false,onFilter:()->Unit={},force:Boolean=false):Boolean {
         val cleaned=CacheMaintenance.clean(writableDatabase,state,now,force=force)
         val changed=CacheMaintenance.filterSchedules(writableDatabase,state,force=cleaned,onStart=onFilter)||cleaned

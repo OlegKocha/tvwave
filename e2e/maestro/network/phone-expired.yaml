@@ -1,0 +1,8 @@
+appId: tv.tvwave.app.debug
+---
+- extendedWaitUntil:
+    notVisible:
+      id: phone-qr
+    timeout: 315000
+- assertVisible:
+    id: phone-renew

@@ -1,0 +1,29 @@
+appId: tv.tvwave.app.debug
+---
+- runFlow: steps/open-export.yaml
+- extendedWaitUntil:
+    visible: '.*Копия проверена и сохранена.*'
+    timeout: 15000
+- assertNotVisible:
+    id: protect
+- tapOn:
+    id: restore
+- tapOn:
+    id: system-picker
+- tapOn: 'legacy-protected.tvwb'
+- assertVisible:
+    id: legacy-open
+- tapOn:
+    id: restore-password
+- pressKey: Remote Dpad Center
+- inputText: "fixturePass1234"
+- hideKeyboard
+- tapOn:
+    id: legacy-open
+- extendedWaitUntil:
+    visible:
+      id: restore-apply
+    timeout: 60000
+- assertVisible: '.*Каналов: 16.*'
+- pressKey: Remote Dpad Center
+- assertVisible: 'Все каналы · 16'

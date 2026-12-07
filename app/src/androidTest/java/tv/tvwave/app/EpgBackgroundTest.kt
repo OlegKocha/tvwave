@@ -64,6 +64,29 @@ class EpgBackgroundTest {
         }.apply{isDaemon=true;start()}}
         override fun close(){gate.countDown();socket.close()}
     }
+    @Test fun automaticRefreshUsesTheSchedulerAndPublishesUsableListings() {
+        guard()
+        Server(xml()).use { server ->
+            val source=legacyEpgSource(server.url)
+            val config=state(listOf(source)).copy(epgAutoUpdate=true)
+            Repository(ctx).use { it.save(config,resetCache=true) }
+            try {
+                EpgUpdateService.enqueue(ctx,listOf(source.id),automatic=true)
+                val scheduler=ctx.getSystemService(android.app.job.JobScheduler::class.java)
+                val scheduled=scheduler.allPendingJobs.single { it.service.className == EpgUpdateService::class.java.name }
+                val inst=InstrumentationRegistry.getInstrumentation()
+                inst.uiAutomation.executeShellCommand("cmd jobscheduler run -f ${ctx.packageName} ${scheduled.id}").close()
+                waitFor { server.requests.get()>0 }
+                server.gate.countDown()
+                waitFor { EpgUpdateService.pending(ctx).isEmpty() && !EpgUpdateService.state.value.running }
+                Repository(ctx).use { repo ->
+                    val now=System.currentTimeMillis()
+                    val listings=repo.schedule(config.channels.single().id,now-1000,now+1000)
+                    assertEquals("Background programme",listings.single().title)
+                }
+            } finally { cancel() }
+        }
+    }
     @Test fun validatorsTrackOnlySuccessfulImportsForTheCurrentSelection() {
         guard()
         val original=xml()

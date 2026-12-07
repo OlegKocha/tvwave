@@ -1,0 +1,8 @@
+appId: tv.tvwave.app.debug
+---
+- launchApp:
+    stopApp: false
+- assertVisible:
+    id: phone-renew
+- assertNotVisible:
+    id: phone-qr

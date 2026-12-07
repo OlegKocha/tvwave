@@ -29,34 +29,69 @@ appId: tv.tvwave.app.debug
     focused: true
 - pressKey: Remote Dpad Center
 - assertVisible:
-    id: file-access-dialog
-- pressKey: back
+    id: document-picker
+    focused: true
 - assertNotVisible:
-    id: file-access-dialog
-- runFlow:
-    when:
-      visible:
-        id: add
-        focused: true
-    commands:
-      - pressKey: Remote Dpad Right
+    id: system-picker
+- pressKey: Remote Dpad Center
 - assertVisible:
-    id: restore
+    id: file-permission
+    focused: true
+- pressKey: back
+- assertVisible:
+    id: document-picker
     focused: true
 - pressKey: Remote Dpad Center
-- runFlow: steps/allow-tv-wave.yaml
 - assertVisible:
-    id: file-browser
+    id: file-permission
+    focused: true
+- pressKey: Remote Dpad Center
 - repeat:
     times: 24
     while:
       notVisible:
-        id: "file:/storage/emulated/0/Download/permission-restore.tvwb"
         focused: true
+        containsDescendants:
+          - text: TV Wave
     commands:
       - pressKey: Remote Dpad Down
 - assertVisible:
-    id: "file:/storage/emulated/0/Download/permission-restore.tvwb"
+    focused: true
+    containsDescendants:
+      - text: TV Wave
+      - id: android:id/switch_widget
+        checked: false
+- takeScreenshot: android-permission
+- pressKey: Remote Dpad Center
+# The summary can still say "Not allowed" after the switch changes.
+- assertVisible:
+    focused: true
+    containsDescendants:
+      - text: TV Wave
+      - id: android:id/switch_widget
+        checked: true
+- pressKey: back
+- extendedWaitUntil:
+    visible:
+      id: 'file:/storage/emulated/0/Download/00-TVWave-QA'
+      focused: true
+    timeout: 10000
+- pressKey: Remote Dpad Center
+- assertVisible:
+    id: 'file:/storage/emulated/0/Download/00-TVWave-QA/00-damaged.tvwb'
+    focused: true
+- pressKey: Remote Dpad Center
+- assertVisible: 'Копия не прошла проверку'
+- assertVisible:
+    id: restore-cancel
+    focused: true
+- assertVisible:
+    id: restore-apply
+    enabled: false
+- pressKey: Remote Dpad Center
+- pressKey: Remote Dpad Down
+- assertVisible:
+    id: 'file:/storage/emulated/0/Download/00-TVWave-QA/permission-restore.tvwb'
     focused: true
 - pressKey: Remote Dpad Center
 - extendedWaitUntil:

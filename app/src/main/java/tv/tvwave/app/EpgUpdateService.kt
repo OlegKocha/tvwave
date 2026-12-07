@@ -5,7 +5,11 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
-import android.os.IBinder
+import android.app.job.JobInfo
+import android.app.job.JobService
+import android.app.job.JobScheduler
+import android.app.job.JobParameters
+import android.content.ComponentName
 import android.os.PowerManager
 import android.os.Process
 import android.os.SystemClock
@@ -27,7 +31,7 @@ import java.util.concurrent.TimeUnit
 data class EpgUpdateState(val running:Boolean=false,val sourceId:String="",val status:String="",val failures:Map<String,String> = emptyMap(),val revision:Long=0,val playlistRevision:Long=0,val playlistFailures:Map<String,String> = emptyMap())
 
 /** Finite user-visible import; independent of Activity lifetime. No playback service. */
-class EpgUpdateService:Service(){
+class EpgUpdateService:JobService(){
     companion object {
         val stateLock=Mutex()
         private val mutable=MutableStateFlow(EpgUpdateState())
@@ -35,6 +39,7 @@ class EpgUpdateService:Service(){
         fun clearPlaylistFailure(id:String){mutable.value=mutable.value.copy(playlistFailures=mutable.value.playlistFailures-id)}
         private var instance:EpgUpdateService?=null
         private var cancelling=false
+        private const val AUTO_JOB=14042
         private const val NOTIFICATION=42
         private const val CHANNEL="epg-updates"
         private fun prefs(c:Context)=c.getSharedPreferences("epg-work",Context.MODE_PRIVATE)
@@ -46,14 +51,22 @@ class EpgUpdateService:Service(){
             android.util.Log.e("TVWaveEPG","$stage: $details")
         }
         fun pending(c:Context):List<String> = runCatching { val a=JSONArray(prefs(c).getString("queue","[]"));(0 until a.length()).map{a.getString(it)}.distinct().take(10) }.getOrDefault(emptyList())
-        fun enqueue(c:Context,ids:List<String>){
+        fun enqueue(c:Context,ids:List<String>, automatic:Boolean=false){
             if(ids.isEmpty()||cancelling)return
             val queue=(pending(c)+ids).distinct().take(10)
-            prefs(c).edit().putString("queue",JSONArray(queue).toString()).commit()
-            ContextCompat.startForegroundService(c,Intent(c,EpgUpdateService::class.java))
+            val automaticQueue = automatic && (pending(c).isEmpty() || prefs(c).getBoolean("automatic", false))
+            prefs(c).edit().putString("queue",JSONArray(queue).toString()).putBoolean("automatic",automaticQueue).commit()
+            if (automaticQueue) {
+                val scheduler = c.getSystemService(JobScheduler::class.java)
+                if (scheduler.allPendingJobs.none { it.id == AUTO_JOB }) {
+                    val info = JobInfo.Builder(AUTO_JOB, ComponentName(c,EpgUpdateService::class.java))
+                        .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY).build()
+                    check(scheduler.schedule(info) == JobScheduler.RESULT_SUCCESS)
+                }
+            } else ContextCompat.startForegroundService(c,Intent(c,EpgUpdateService::class.java))
         }
         fun resume(c:Context){
-            if(pending(c).isNotEmpty())runCatching{enqueue(c,pending(c))}.onFailure{
+            if(pending(c).isNotEmpty())runCatching{enqueue(c,pending(c),prefs(c).getBoolean("automatic",false))}.onFailure{
                 logFailure("resume",it)
                 mutable.value=mutable.value.copy(status=tr("could_not_resume_the_update_try_again_in_settings"))
             }
@@ -62,6 +75,7 @@ class EpgUpdateService:Service(){
             cancelling=true
             try {
                 prefs(c).edit().putString("queue","[]").commit()
+                c.getSystemService(JobScheduler::class.java).cancel(AUTO_JOB)
                 val service=instance
                 service?.job?.cancel();service?.downloader?.cancel();service?.job?.join()
                 service?.stopSelf()
@@ -76,7 +90,22 @@ class EpgUpdateService:Service(){
     private var wake:PowerManager.WakeLock?=null
     private val client=OkHttpClient.Builder().connectTimeout(20,TimeUnit.SECONDS).readTimeout(45,TimeUnit.SECONDS).callTimeout(12,TimeUnit.MINUTES).build()
     private val downloader=EpgDownload(client)
-    override fun onBind(intent:Intent?):IBinder?=null
+    private var automaticJob: JobParameters? = null
+    private var foreground = false
+
+    override fun onStartJob(params: JobParameters): Boolean {
+        if (cancelling || pending(this).isEmpty()) return false
+        automaticJob = params
+        startQueue()
+        return true
+    }
+    override fun onStopJob(params: JobParameters): Boolean {
+        automaticJob = null
+        if (foreground) return false
+        job?.cancel()
+        downloader.cancel()
+        return !cancelling && pending(this).isNotEmpty()
+    }
     override fun onCreate(){
         super.onCreate();instance=this
         if(Build.VERSION.SDK_INT>=26)getSystemService(NotificationManager::class.java).createNotificationChannel(NotificationChannel(CHANNEL,tr("programme_guide_update"),NotificationManager.IMPORTANCE_LOW))
@@ -93,28 +122,54 @@ class EpgUpdateService:Service(){
         val n=notification(tr("update_continues_in_the_background"))
         if(Build.VERSION.SDK_INT>=29)startForeground(NOTIFICATION,n,ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)else startForeground(NOTIFICATION,n)
         if(intent?.action=="cancel") {scope.launch{cancelAndWait(this@EpgUpdateService)};return START_NOT_STICKY}
-        if(job?.isActive!=true){
-            wake=(getSystemService(POWER_SERVICE) as PowerManager).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"TVWave:EPG").apply{acquire(60*60*1000L)}
-            job=scope.launch {
-                try{withTimeout(50*60*1000L){runQueue()}}
-                catch(_:TimeoutCancellationException){mutable.value=mutable.value.copy(status=tr("update_paused_it_will_resume_the_next_time_you_open_the_app"))}
-                catch(_:CancellationException){}
-                catch(e:Exception){logFailure("queue",e);mutable.value=mutable.value.copy(status=tr("could_not_resume_the_update_open_the_app_and_try_again"))}
-                finally{
-                    downloader.cancel()
-                    wake?.let{if(it.isHeld)it.release()};wake=null
-                    mutable.value=mutable.value.copy(running=false,sourceId="")
-                    if(Build.VERSION.SDK_INT>=24)stopForeground(STOP_FOREGROUND_REMOVE)else @Suppress("DEPRECATION") stopForeground(true)
-                    stopSelf()
+        foreground = true
+        if (wake?.isHeld != true) wake=(getSystemService(POWER_SERVICE) as PowerManager).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"TVWave:EPG").apply{acquire(60*60*1000L)}
+        startQueue()
+        return START_STICKY
+    }
+    private var restartRequested = false
+    private fun startQueue() {
+        val previous = job
+        if (previous != null && !previous.isCompleted) {
+            if (previous.isCancelled) restartRequested = true
+            return
+        }
+        restartRequested = false
+        job = scope.launch {
+            try {
+                withTimeout(50*60*1000L) { runQueue() }
+            } catch (_: TimeoutCancellationException) {
+                mutable.update { it.copy(status=tr("update_paused_it_will_resume_the_next_time_you_open_the_app")) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                logFailure("queue", e)
+                mutable.update { it.copy(status=tr("could_not_resume_the_update_open_the_app_and_try_again")) }
+            } finally {
+                downloader.cancel()
+                val restart = restartRequested && !cancelling && pending(this@EpgUpdateService).isNotEmpty() &&
+                    (foreground || automaticJob != null)
+                if (restart) {
+                    currentCoroutineContext().job.invokeOnCompletion { scope.launch { startQueue() } }
+                } else {
+                    wake?.let { if (it.isHeld) it.release() }
+                    wake = null
+                    mutable.update { it.copy(running=false, sourceId="") }
+                    automaticJob?.let { jobFinished(it, !cancelling && pending(this@EpgUpdateService).isNotEmpty()) }
+                    automaticJob = null
+                    if (foreground) {
+                        if (Build.VERSION.SDK_INT>=24) stopForeground(STOP_FOREGROUND_REMOVE) else @Suppress("DEPRECATION") stopForeground(true)
+                        foreground = false
+                        stopSelf()
+                    }
                 }
             }
         }
-        return START_STICKY
     }
     private var notified=0L
     private fun progress(source:EpgSource,text:String){
         mutable.update { it.copy(running=true,sourceId=source.id,status=text) }
-        if(SystemClock.elapsedRealtime()-notified>1000){notified=SystemClock.elapsedRealtime();getSystemService(NotificationManager::class.java).notify(NOTIFICATION,notification(text))}
+        if(foreground && SystemClock.elapsedRealtime()-notified>1000){notified=SystemClock.elapsedRealtime();getSystemService(NotificationManager::class.java).notify(NOTIFICATION,notification(text))}
     }
     private class SelectionChanged:Exception()
     private suspend fun refreshPlaylists(){
@@ -162,6 +217,13 @@ class EpgUpdateService:Service(){
     private suspend fun runQueue(){
         mutable.value=mutable.value.copy(running=true)
         val began=SystemClock.elapsedRealtime()
+        if (prefs(this).getBoolean("automatic",false)) {
+            val enabled = withContext(worker) { stateLock.withLock { Repository(this@EpgUpdateService).use { it.load().epgAutoUpdate } } }
+            if (!enabled && prefs(this).getBoolean("automatic",false)) {
+                prefs(this).edit().remove("queue").commit()
+                return
+            }
+        }
         refreshPlaylists()
         if(pending(this).isNotEmpty())maintainBeforeUpdate()
         val dir=File(filesDir,"epg-work").apply{mkdirs()}

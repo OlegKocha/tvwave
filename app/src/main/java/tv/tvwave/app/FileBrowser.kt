@@ -1,11 +1,15 @@
 package tv.tvwave.app
 
 import android.Manifest
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.os.storage.StorageManager
 import android.provider.Settings
 import android.text.format.Formatter
 import android.view.KeyEvent
@@ -71,17 +75,40 @@ internal object BrowserFiles {
             ?.sortedWith(compareBy<File>{!it.isDirectory}.thenBy{it.name.lowercase()})
     }
 }
+private data class BrowserVolume(val root: File, val label: String)
+
+private fun storageVolumes(context: Context): List<BrowserVolume> {
+    val primary = Environment.getExternalStorageDirectory()
+    val internal = BrowserVolume(primary, tr("files_tv_storage"))
+    val mounts = if (Build.VERSION.SDK_INT >= 30) {
+        context.getSystemService(StorageManager::class.java).storageVolumes.mapNotNull { volume ->
+            volume.directory?.takeIf { volume.state in setOf(Environment.MEDIA_MOUNTED, Environment.MEDIA_MOUNTED_READ_ONLY) }
+                ?.let { BrowserVolume(it, volume.getDescription(context)) }
+        }
+    } else {
+        val suffix = "/Android/data/${context.packageName}/files"
+        context.getExternalFilesDirs(null).filterNotNull().mapNotNull { dir ->
+            dir.path.takeIf { it.endsWith(suffix) }?.removeSuffix(suffix)?.let(::File)?.let { BrowserVolume(it, it.name) }
+        }
+    }
+    return (listOf(internal) + mounts).distinctBy { it.root }
+}
+
 private data class BrowserListing(val current:List<File>?=emptyList(),val parent:List<File> = emptyList(),val loading:Boolean=true)
 
 @Composable fun FileBrowser(playlist:Boolean,active:Boolean,error:String="",busy:Boolean=false,
     reviewing:Boolean=false,verified:Boolean=false,reviewContent:@Composable ()->Unit={},
     onSelection:()->Unit={},onRestore:()->Unit={},onCancelReview:()->Unit={},onFile:(File)->Unit,onClose:()->Unit){
     val context=LocalContext.current
-    val root=remember{Environment.getExternalStorageDirectory()}
-    var directory by remember{mutableStateOf(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS).takeIf{it.isDirectory}?:root)}
-    var preferred by remember{mutableStateOf("")}
-    var selected by remember{mutableStateOf<File?>(null)}
-    var refresh by remember{mutableIntStateOf(0)}
+    var refresh by remember { mutableIntStateOf(0) }
+    val volumes = remember(refresh) { storageVolumes(context) }
+    var selectedRoot by remember { mutableStateOf(volumes.first().root) }
+    val root = volumes.firstOrNull { it.root == selectedRoot }?.root ?: volumes.first().root
+    var directory by remember(root) { mutableStateOf(
+        if (root == volumes.first().root) File(root, Environment.DIRECTORY_DOWNLOADS).takeIf { it.isDirectory } ?: root else root
+    ) }
+    var preferred by remember(root) { mutableStateOf("") }
+    var selected by remember(root) { mutableStateOf<File?>(null) }
     var permissionError by remember{mutableStateOf("")}
     val allowed=remember(refresh){if(Build.VERSION.SDK_INT>=30)Environment.isExternalStorageManager()else ContextCompat.checkSelfPermission(context,Manifest.permission.READ_EXTERNAL_STORAGE)==PackageManager.PERMISSION_GRANTED}
     val legacyPermission=rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()){refresh++}
@@ -89,7 +116,23 @@ private data class BrowserListing(val current:List<File>?=emptyList(),val parent
     DisposableEffect(lifecycle){
         val observer=LifecycleEventObserver{_,event->if(event==Lifecycle.Event.ON_RESUME)refresh++}
         lifecycle.addObserver(observer)
-        onDispose{lifecycle.removeObserver(observer)}
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                refresh++
+                onSelection()
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_MEDIA_MOUNTED)
+            addAction(Intent.ACTION_MEDIA_UNMOUNTED)
+            addAction(Intent.ACTION_MEDIA_REMOVED)
+            addDataScheme("file")
+        }
+        ContextCompat.registerReceiver(context, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        onDispose {
+            lifecycle.removeObserver(observer)
+            context.unregisterReceiver(receiver)
+        }
     }
     val rowFocus=remember{mutableMapOf<String,FocusRequester>()}
     val detailsFocus=remember{FocusRequester()}
@@ -103,9 +146,11 @@ private data class BrowserListing(val current:List<File>?=emptyList(),val parent
         }
     }
     var detailsFocused by remember{mutableStateOf(false)}
+    var listFocused by remember { mutableStateOf(false) }
     val detailsScroll=rememberScrollState()
     val scope=rememberCoroutineScope()
     val snapshot by produceState(BrowserListing(),directory,playlist,refresh){
+        if (!allowed) { value=BrowserListing(loading=false); return@produceState }
         value=BrowserListing()
         value=withContext(Dispatchers.IO){BrowserListing(BrowserFiles.list(root,directory,playlist),
             if(directory==root)emptyList()else directory.parentFile?.let{BrowserFiles.list(root,it,playlist)}.orEmpty(),false)}
@@ -122,14 +167,14 @@ private data class BrowserListing(val current:List<File>?=emptyList(),val parent
         if(BrowserFiles.inside(root,dir)){preferred=focus;directory=dir;selected=null;onSelection()}
     }
     fun up(){if(directory!=root)directory.parentFile?.let{go(it,directory.name)}else onClose()}
-    BackHandler(enabled=active){if(!busy){if(detailsFocused||reviewFocused)returnToFile()else up()}}
+    BackHandler(enabled=active){if(!busy){if(!allowed)onClose() else if(detailsFocused||reviewFocused)returnToFile()else up()}}
     val input=LocalInputModeManager.current
     val list=snapshot.current.orEmpty()
     val focusIndex=list.indexOfFirst{if(selected!=null)it==selected else it.name==preferred}.coerceAtLeast(0)
     LaunchedEffect(directory,snapshot,active,allowed){
         if(!active||snapshot.loading)return@LaunchedEffect
         selected=list.getOrNull(focusIndex)
-        scroll.scrollToItem(focusIndex)
+        if (allowed && list.isNotEmpty()) scroll.scrollToItem(focusIndex)
         input.requestInputMode(InputMode.Keyboard)
         repeat(8){
             delay(60)
@@ -139,6 +184,7 @@ private data class BrowserListing(val current:List<File>?=emptyList(),val parent
     Column(Modifier.fillMaxSize().background(T.surface).padding(horizontal=T.safe,vertical=T.pad).testTag("file-browser").focusGroup()
         .onPreviewKeyEvent { event ->
             if(busy)return@onPreviewKeyEvent true
+            if (!listFocused && !detailsFocused && !reviewFocused) return@onPreviewKeyEvent false
             if(event.nativeKeyEvent.keyCode==KeyEvent.KEYCODE_DPAD_LEFT){
                 if(event.nativeKeyEvent.action==KeyEvent.ACTION_DOWN&&event.nativeKeyEvent.repeatCount==0){
                     if(detailsFocused||reviewFocused)returnToFile()else if(directory!=root)up()
@@ -158,6 +204,12 @@ private data class BrowserListing(val current:List<File>?=emptyList(),val parent
                 Text(tr(if(playlist)"choose_file_m275"else"restore_backup"),color=T.text,fontSize=T.title,fontWeight=FontWeight.SemiBold)
                 Text(BrowserFiles.path(root,directory),color=T.muted,fontSize=T.caption,maxLines=1,overflow=TextOverflow.Ellipsis,modifier=Modifier.testTag("file-path"))
             }
+            if (allowed) volumes.filter { it.root != root }.forEach { volume ->
+                BrowserButton(volume.label, Modifier.testTag("storage:${volume.root.path}")) {
+                    selectedRoot = volume.root
+                    onSelection()
+                }
+            }
             BrowserButton(tr("files_close"),Modifier.focusRequester(close).testTag("file-close"),enabled=!busy,onClick=onClose)
         }
         if(busy&&!reviewing)Text(tr("files_loading"),color=T.muted,fontSize=T.caption)
@@ -168,11 +220,14 @@ private data class BrowserListing(val current:List<File>?=emptyList(),val parent
                 permissionError=""
                 if(Build.VERSION.SDK_INT>=30)runCatching{
                     context.startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,Uri.parse("package:${context.packageName}")))
+                }.recoverCatching {
+                    context.startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
                 }.onFailure{permissionError=tr("this_firmware_does_not_support_this_permission")}
                 else legacyPermission.launch(Manifest.permission.READ_EXTERNAL_STORAGE)
             }
         }
         if(permissionError.isNotEmpty())Text(permissionError,color=T.danger,fontSize=T.caption)
+        if (!allowed) return@Column
         Row(Modifier.weight(1f).fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(T.pad)){
             Column(Modifier.weight(.27f),verticalArrangement=Arrangement.spacedBy(T.small)){
                 Text(if(directory==root)tr("files_tv_storage")else directory.parentFile?.name.orEmpty().let{if(directory.parentFile==root)"/"else it},color=T.text,fontSize=T.body,fontWeight=FontWeight.SemiBold,maxLines=1,overflow=TextOverflow.Ellipsis)
@@ -191,7 +246,7 @@ private data class BrowserListing(val current:List<File>?=emptyList(),val parent
             Column(Modifier.weight(.40f),verticalArrangement=Arrangement.spacedBy(T.small)){
                 Text(if(directory==root)"/"else directory.name,color=T.text,fontSize=T.body,fontWeight=FontWeight.SemiBold,maxLines=1,overflow=TextOverflow.Ellipsis)
                 Text(tr("files_current"),color=T.muted,fontSize=T.micro)
-                LazyColumn(state=scroll,modifier=Modifier.weight(1f).testTag("file-list"),verticalArrangement=Arrangement.spacedBy(T.tiny)){
+                LazyColumn(state=scroll,modifier=Modifier.weight(1f).testTag("file-list").onFocusChanged { listFocused=it.hasFocus }.focusGroup(),verticalArrangement=Arrangement.spacedBy(T.tiny)){
                     itemsIndexed(list,key={_,file->file.path}){index,file->
                         val requester=rowFocus.getOrPut(file.path){FocusRequester()}
                         BrowserRow(file.name,file.isDirectory,true,false,

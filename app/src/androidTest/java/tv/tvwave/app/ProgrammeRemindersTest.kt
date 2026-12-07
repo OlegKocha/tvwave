@@ -151,8 +151,10 @@ class ProgrammeRemindersTest {
             key(KeyEvent.KEYCODE_DPAD_DOWN);key(KeyEvent.KEYCODE_DPAD_DOWN);key(KeyEvent.KEYCODE_DPAD_CENTER)
             visible("reminders-page")
             key(KeyEvent.KEYCODE_BACK)
-            waitFor("Guide restored"){device.hasObject(By.text("Тестовый канал 1"))}
-            key(KeyEvent.KEYCODE_DPAD_LEFT);key(KeyEvent.KEYCODE_DPAD_LEFT)
+            waitFor("Guide restored and ready for the remote"){device.hasObject(By.res("guide").focused(true))}
+            key(KeyEvent.KEYCODE_DPAD_LEFT)
+            waitFor("Group list focused"){device.hasObject(By.res("group:"+BuiltinGroups.ALL).focused(true))}
+            key(KeyEvent.KEYCODE_DPAD_LEFT)
             waitFor("Guide always returns to TV, not stale Reminders"){device.findObject(By.res("main-tv"))?.isFocused==true}
         }
     }

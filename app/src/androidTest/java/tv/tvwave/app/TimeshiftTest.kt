@@ -257,13 +257,24 @@ class TimeshiftTest {
             assertTrue("Seek advances within the recorded interval",position()>paused)
             call("tune",channel,true)
             await("Programme metadata remains visible"){device.hasObject(By.res("player-programme-title").textContains("Передача"))}
-            val clock=device.findObject(By.res("player-position")).text
-            assertTrue("Position is in the short local recording: $clock",clock.matches(Regex("00:[0-5][0-9]")))
-            val remaining=device.findObject(By.res("player-remaining")).text
-            assertTrue("Time to live: $remaining",remaining.matches(Regex("00:[0-5][0-9]")))
+            fun seconds(label:String) = label.removePrefix("−").split(":").fold(0){n,part -> n*60+part.toInt()}
+            fun assertProgrammeClock() {
+                val elapsed = device.findObject(By.res("player-position")).text
+                val remaining = device.findObject(By.res("player-remaining")).text
+                assertTrue("Remaining label: $remaining", remaining.startsWith("−"))
+                val total = seconds(elapsed) + seconds(remaining)
+                assertTrue("One-hour listing: $elapsed / $remaining", total in 3598..3601)
+            }
+            assertProgrammeClock()
+            val shots = InstrumentationRegistry.getInstrumentation().targetContext.getExternalFilesDir(null)
+            device.takeScreenshot(File(shots,"timeshift-paused.png"))
             call("resumePlayback",true);await("Resume"){isPlaying()}
             call("seekLocal",ring.window.start+1000);await("Seek local"){isPlaying()}
             assertTrue(prop<Boolean>("timeshiftDelayed"))
+            call("tune",channel,true)
+            await("Delayed HUD"){device.hasObject(By.res("player-position"))}
+            assertProgrammeClock()
+            device.takeScreenshot(File(shots,"timeshift-rewound.png"))
             call("returnToLive",channel);await("Return live"){isPlaying()};assertFalse(prop<Boolean>("timeshiftDelayed"))
             val before=ring.window.end;call("showReminders")
             await("Capture and playback continue in reminders",10000){ring.window.end>before&&isPlaying()}

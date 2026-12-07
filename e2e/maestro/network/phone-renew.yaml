@@ -1,0 +1,6 @@
+appId: tv.tvwave.app.debug
+---
+- tapOn:
+    id: phone-renew
+- assertVisible:
+    id: phone-qr

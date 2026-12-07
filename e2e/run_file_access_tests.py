@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 from pathlib import Path
+from scoped_documents import stage_document
 import re
 import subprocess
 
@@ -21,7 +22,6 @@ adb = ['adb', '-s', args.device]
 package = 'tv.tvwave.app.debug'
 test_package = package + '.test'
 backup_dir = '/sdcard/Download/TVWave'
-restore_file = '/sdcard/Download/permission-restore.tvwb'
 
 
 def shell(*args):
@@ -52,23 +52,49 @@ def flow(name):
 
 # An existing backup must never count as evidence for a new export.
 shell('mkdir', '-p', backup_dir)
-for name in ['export', 'grant-export', 'restore']:
+for name in ['export', 'owned-restore', 'restore', 'protected', 'privacy']:
+    if name in ('owned-restore', 'privacy'):
+        flow(name)
+        continue
     reinstall()
     if name == 'restore':
-        subprocess.run([*adb, 'push', output / 'first-export.tvwb', restore_file], check=True)
+        # Restore after reinstall, with no external picker available.
+        subprocess.run([*adb, 'uninstall', test_package], check=True)
+        folder = '/sdcard/Download/00-TVWave-QA'
+        shell('mkdir', '-p', folder)
+        subprocess.run([*adb, 'push', output / 'first-export.tvwb', folder + '/permission-restore.tvwb'], check=True)
+        damaged = bytearray((output / 'first-export.tvwb').read_bytes())
+        damaged[-1] ^= 1
+        subprocess.run([*adb, 'shell', '-T', 'tee', folder + '/00-damaged.tvwb'], input=damaged,
+                       stdout=subprocess.DEVNULL, check=True)
         flow(name)
-    else:
+        # Reinstall the test harness only after the user has restored and relaunched the app.
+        subprocess.run([*adb, 'install', apk_dir / 'androidTest/debug/app-debug-androidTest.apk'], check=True)
         result = shell('am', 'instrument', '-w', '-e', 'class',
-                       'tv.tvwave.app.TvNavigationTest#seedForMaestro',
+                       'tv.tvwave.app.FileAccessWorkflowTest#restoredConfiguration',
                        test_package + '/androidx.test.runner.AndroidJUnitRunner')
         if 'OK (1 test)' not in result:
             raise RuntimeError(result)
+    else:
+        result = shell('am', 'instrument', '-w', '-e', 'class',
+                       'tv.tvwave.app.TvNavigationTest#seedForMaestro',
+                       '-e', 'legacyBackup', str(name == 'protected').lower(),
+                       test_package + '/androidx.test.runner.AndroidJUnitRunner')
+        if 'OK (1 test)' not in result:
+            raise RuntimeError(result)
+        if name == 'protected':
+            legacy = subprocess.check_output([*adb, 'exec-out', 'run-as', package, 'cat', 'cache/legacy-qa.tvwb'])
+            if legacy[:8] != b'HOMTVBK1':
+                raise RuntimeError('Expected a legacy encrypted backup')
+            stage_document(adb, 'legacy-protected.tvwb', legacy)
+            flow(name)
+            continue
         before = backup_names()
         flow(name)
         created = backup_names() - before
         if len(created) != 1:
             raise RuntimeError(f'Expected one new backup, found {created}')
         data = subprocess.check_output([*adb, 'exec-out', 'cat', created.pop()])
-        if len(data) <= 48 or hashlib.sha256(data[48:]).digest() != data[16:48]:
+        if data[:8] != b'TVWAVBK3' or len(data) <= 48 or hashlib.sha256(data[48:]).digest() != data[16:48]:
             raise RuntimeError('Export payload checksum mismatch')
-        (output / ('first-export.tvwb' if name == 'export' else 'second-export.tvwb')).write_bytes(data)
+        (output / 'first-export.tvwb').write_bytes(data)

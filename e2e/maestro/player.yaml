@@ -24,7 +24,14 @@ appId: tv.tvwave.app.debug
     notVisible: "Избранное"
     timeout: 10000
 - pressKey: Remote Dpad Center
-- assertVisible: "Субтитры"
+- assertVisible:
+    id: player-pause
+    focused: true
+- assertVisible: "Пауза"
+- pressKey: Remote Dpad Center
+- assertVisible: "Смотреть"
+- pressKey: Remote Dpad Center
+- assertVisible: "Пауза"
 - pressKey: back
 - pressKey: back
 - assertVisible:

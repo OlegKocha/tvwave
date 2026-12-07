@@ -33,15 +33,11 @@ class RestoreEntryTest {
                 }
                 node("add",true)
                 device.pressDPadRight();node("restore",true);device.pressDPadCenter()
-                node("file-list")
+                node("document-picker",true)
                 assertFalse(device.hasObject(By.res("export")))
                 android.os.SystemClock.sleep(400)
                 device.takeScreenshot(java.io.File(ctx.getExternalFilesDir(null),"restore-direct.png"))
-                if(node("file-path").text!="/"){
-                    device.pressBack()
-                    android.os.SystemClock.sleep(400)
-                    assertEquals("/",node("file-path").text)
-                }
+
                 device.pressBack()
                 node("welcome-settings")
                 assertFalse(device.hasObject(By.res("export")))

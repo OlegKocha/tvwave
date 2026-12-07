@@ -272,8 +272,11 @@ object EpgCache {
         db.rawQuery("""SELECT 1 FROM guide_listing p WHERE p.channel=? AND p.end>? LIMIT 1""",
             arrayOf(channel,(oldest-offsetMinutes*60000L).toString())).use { it.moveToFirst() }
 
-    fun schedule(db:SQLiteDatabase,channel:String,from:Long,to:Long,limit:Int=300,offsetMinutes:Int=0):List<Programme> {
+    fun schedule(db:SQLiteDatabase,channel:String,from:Long,to:Long,limit:Int=300,offsetMinutes:Int=0):List<Programme> =
+        readSchedule(db,channel,from,to,limit.coerceIn(1,10000),offsetMinutes)
+
+    internal fun readSchedule(db:SQLiteDatabase,channel:String,from:Long,to:Long,limit:Int,offsetMinutes:Int):List<Programme> {
         val offset=offsetMinutes*60000L
-        return db.rawQuery("SELECT p.epg,p.start,p.end,p.title,p.description FROM guide_listing p WHERE p.channel=? AND p.end>? AND p.start<? ORDER BY p.start LIMIT ?",arrayOf(channel,(from-offset).toString(),(to-offset).toString(),limit.coerceIn(1,10000).toString())).use{c->buildList{while(c.moveToNext())add(Programme(c.getString(0),c.getLong(1)+offset,c.getLong(2)+offset,c.getString(3),c.getString(4)))}}
+        return db.rawQuery("SELECT p.epg,p.start,p.end,p.title,p.description FROM guide_listing p WHERE p.channel=? AND p.end>? AND p.start<? ORDER BY p.start LIMIT ?",arrayOf(channel,(from-offset).toString(),(to-offset).toString(),limit.toString())).use{c->buildList{while(c.moveToNext())add(Programme(c.getString(0),c.getLong(1)+offset,c.getLong(2)+offset,c.getString(3),c.getString(4)))}}
     }
 }

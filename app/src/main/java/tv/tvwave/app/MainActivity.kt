@@ -14,7 +14,6 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.os.Environment
 import android.provider.MediaStore
 import android.provider.Settings
 import android.view.KeyEvent as AndroidKey
@@ -132,43 +131,6 @@ class MainActivity : ComponentActivity() {
         if(Build.VERSION.SDK_INT < 26 || packageManager.canRequestPackageInstalls()) installAppUpdate()
         else appUpdates.installerMessage("update_permission_denied")
     }
-    private var pendingFileAction by mutableStateOf<(() -> Unit)?>(null)
-    private val fileAccessSettings = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
-        continueFileAction()
-    }
-    private val legacyFileAccess = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
-        continueFileAction()
-    }
-    private fun hasFileAccess() = if(Build.VERSION.SDK_INT >= 30) Environment.isExternalStorageManager()
-        else androidx.core.content.ContextCompat.checkSelfPermission(this, android.Manifest.permission.READ_EXTERNAL_STORAGE) == android.content.pm.PackageManager.PERMISSION_GRANTED
-    private fun withFileAccess(action: () -> Unit) {
-        if(hasFileAccess()) action() else pendingFileAction = action
-    }
-    private fun continueFileAction() {
-        if(!hasFileAccess()) return
-        val action = pendingFileAction
-        pendingFileAction = null
-        action?.invoke()
-    }
-    @Composable private fun FileAccessDialog() {
-        if(pendingFileAction == null) return
-        val first = remember { FocusRequester() }
-        LaunchedEffect(Unit) { first.requestFocus() }
-        AlertDialog(
-            modifier=Modifier.semantics { testTagsAsResourceId=true }.testTag("file-access-dialog"),
-            containerColor=T.surface,
-            onDismissRequest={pendingFileAction=null},
-            title={Text(tr("file_access_title"),color=T.text)},
-            text={Text(tr("file_access_explanation"),color=T.text)},
-            confirmButton={TextButton(modifier=Modifier.testTag("file-access-settings").focusRequester(first),onClick={
-                if(Build.VERSION.SDK_INT >= 30) {
-                    try { fileAccessSettings.launch(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:$packageName"))) }
-                    catch(_:android.content.ActivityNotFoundException) { message=tr("file_access_unavailable") }
-                } else legacyFileAccess.launch(android.Manifest.permission.READ_EXTERNAL_STORAGE)
-            }) { Text(tr("allow_access")) }},
-            dismissButton={TextButton(modifier=Modifier.testTag("file-access-cancel"),onClick={pendingFileAction=null}) { Text(tr("cancel")) }}
-        )
-    }
     private lateinit var repository: Repository
     private lateinit var player: ExoPlayer
     private lateinit var playbackDisplayMode:PlaybackDisplayMode
@@ -178,9 +140,7 @@ class MainActivity : ComponentActivity() {
     private var applying by mutableStateOf(false)
     private var loaded by mutableStateOf(false)
     private var loadFailed by mutableStateOf(false)
-    private val exitConfirmation=ExitConfirmation()
-    private var exitHint by mutableStateOf(false)
-    private var exitHintRevision by mutableIntStateOf(0)
+    private var hiddenHudKey: Int? = null
     private var epgDraft by mutableStateOf("")
     private var epgUpdating by mutableStateOf(false)
     private var epgStatus by mutableStateOf("")
@@ -236,7 +196,13 @@ class MainActivity : ComponentActivity() {
     private val guideSearch=GuideSearchState()
     private val searchHistory by lazy { SearchHistory(getSharedPreferences("search_history",MODE_PRIVATE)) }
     private fun rememberSearch(term:String=guideSearch.submittedQuery){guideSearch.recentQueries=searchHistory.record(term)}
-    private var screen by mutableStateOf("guide")
+    private var currentScreen by mutableStateOf("guide")
+    private var screen: String
+        get() = currentScreen
+        set(value) {
+            if (currentScreen == "phone" && value != "phone") closePhone()
+            currentScreen = value
+        }
     private var backgroundScreen by mutableStateOf("guide")
     private val panelStack=mutableListOf<String>()
     private val panelFocus=mutableMapOf<String,String>()
@@ -274,6 +240,7 @@ class MainActivity : ComponentActivity() {
     private var bufferingJob:Job?=null
     private var recoveryStatus by mutableStateOf("")
     private var phoneSession by mutableStateOf<PhoneLink?>(null)
+    private var phoneRequest by mutableStateOf<Any?>(null)
     private var phoneTarget="source"
     private var phoneSeconds by mutableLongStateOf(0L)
     private var recentHud by mutableStateOf(false)
@@ -287,13 +254,16 @@ class MainActivity : ComponentActivity() {
     private var candidate by mutableStateOf<Playlist?>(null)
     private var chosenName by mutableStateOf("")
     private var password by mutableStateOf("")
+    private var reviewingLocalBackup by mutableStateOf(false)
     private var restoreBytes: ByteArray?=null
     private var restoreState by mutableStateOf<AppState?>(null)
-    private var reviewingBackup by mutableStateOf(false)
     private var exportBytes: ByteArray?=null
     private var ioJob: Job?=null
     private var filePurpose="playlist"
     private var previousScreen="source"
+    private val importPicker = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        if (result.resultCode == RESULT_OK) result.data?.data?.let(::readDocument)
+    }
     private val exportPicker=registerForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
         if(uri==null) { exportBytes?.fill(0);exportBytes=null;message=tr("save_cancelled") }
         else saveExport(uri)
@@ -315,21 +285,13 @@ class MainActivity : ComponentActivity() {
         val manifest=player.currentManifest as? androidx.media3.exoplayer.hls.HlsManifest
         return ((manifest?.mediaPlaylist?.startTimeUs?.div(1000)?:timeshift.window.start)+player.currentPosition).coerceIn(timeshift.window.start,timeshift.window.end)
     }
-    private fun timelineProgramme()=archiveSession?.programme?:programme(playing?.id,if(localPlayback)localTime()else System.currentTimeMillis())
     // The recorder can publish a segment before ExoPlayer refreshes its playlist,
     // and evict one while it is still listed there. Only their intersection is seekable.
-    private data class RecordedRange(val origin:Long,val start:Long,val end:Long,val cursor:Long,val manifestLimit:Long) {
-        val duration get()=end-start
+    private data class RecordedRange(val origin:Long,val start:Long,val end:Long,val cursor:Long) {
         val canRewind get()=cursor>start
         val canForward get()=end-cursor>=1000
-        fun offset(time:Long) = time.coerceIn(start,end)-start
         fun target(time:Long) = time.coerceIn(start,end)
-        fun track(programme:Programme?, preview:Long?):RecordingTrack {
-            val left=minOf(start,programme?.start?:start)
-            val right=maxOf(end,programme?.end?:manifestLimit)
-            val width=(right-left).coerceAtLeast(1).toFloat()
-            return RecordingTrack((start-left)/width,(end-left)/width,(target(preview?:cursor)-left)/width)
-        }
+
     }
     private fun recordedRange():RecordedRange? {
         if(!localPlayback || !player.isCurrentMediaItemSeekable)return null
@@ -345,7 +307,7 @@ class MainActivity : ComponentActivity() {
         val liveEdge=if(timeshiftDelayed)
             (liveClockOffset+SystemClock.elapsedRealtime()).coerceIn(playhead,end-1)
         else playhead
-        return RecordedRange(origin,start,liveEdge,playhead,end)
+        return RecordedRange(origin,start,liveEdge,playhead)
     }
     private fun seekLocal(time:Long){
         val range=recordedRange()?:return
@@ -381,6 +343,15 @@ class MainActivity : ComponentActivity() {
     }
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        savedInstanceState?.getString("document-purpose")?.let { purpose ->
+            filePurpose=purpose
+            previousScreen=savedInstanceState.getString("document-return") ?: "guide"
+            editingPlaylist=savedInstanceState.getString("document-playlist")
+            sourceName=savedInstanceState.getString("document-name").orEmpty()
+            if (purpose=="playlist") sourceMode="file"
+            panelStack.addAll(savedInstanceState.getStringArrayList("document-stack").orEmpty())
+            screen=savedInstanceState.getString("document-screen") ?: "files"
+        }
         @Suppress("DEPRECATION")
         window.decorView.systemUiVisibility=View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
         repository=Repository(this)
@@ -491,7 +462,11 @@ class MainActivity : ComponentActivity() {
     }
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if(hasFocus)updateWindowFocusRevision++
+        if(hasFocus)updateWindowFocusRevision++ else closePhone()
+    }
+    override fun onPause() {
+        closePhone()
+        super.onPause()
     }
     override fun onStart(){super.onStart();if(::player.isInitialized)playbackDisplayMode.setForeground(true);if(loaded&&!loadFailed)EpgUpdateService.resume(this)}
     override fun onStop(){
@@ -505,8 +480,19 @@ class MainActivity : ComponentActivity() {
             pausePlayback()
         }
         timeshiftDelayed=false;timeshiftTick++;cancelArchiveLoad()
-        exitConfirmation.reset();exitHint=false;super.onStop();closePhone();cancelRecovery()
+        hiddenHudKey=null;super.onStop();closePhone();cancelRecovery()
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    }
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        if (screen == "files" || screen == "backupBrowser") {
+            outState.putString("document-screen", screen)
+            outState.putString("document-purpose", filePurpose)
+            outState.putString("document-return", previousScreen)
+            outState.putString("document-playlist", editingPlaylist)
+            outState.putString("document-name", sourceName)
+            outState.putStringArrayList("document-stack", ArrayList(panelStack))
+        }
     }
     override fun onDestroy(){
         stopMedia()
@@ -560,33 +546,70 @@ class MainActivity : ComponentActivity() {
         else if(player.isPlaying || (player.playWhenReady && player.playbackState==Player.STATE_BUFFERING)){cancelRecovery();pausePlayback()}
         else if(playback in listOf("error","stopped"))retryPlayback()else resumePlayback()
     }
-    private fun closePhone(){phoneSession?.close();phoneSession=null}
-    private fun openPhone(target:String){work{
-        closePhone();phoneTarget=target
-        lateinit var session:PhoneLink
-        session=withContext(Dispatchers.IO){PhoneLink(PhoneLink.lanAddress(this@MainActivity)){value->runOnUiThread{
-            if(phoneSession===session&&screen=="phone"){
-                if(phoneTarget=="source"){sourceUrl=value;sourceMode="url";candidate=null}else epgDraft=value
-                back();panelFocus[phoneTarget]=if(phoneTarget=="source")"validate"else"epg-save"
-                message=tr("url_received_from_your_phone_check_it_before_saving")
+    private fun closePhone() {
+        phoneRequest = null
+        phoneSession?.close()
+        phoneSession = null
+    }
+    private fun openPhone(target: String) {
+        closePhone()
+        phoneTarget = target
+        openPanel("phone")
+        phoneRequest = Any()
+    }
+    @Composable private fun PhoneScreen() {
+        val request = phoneRequest
+        LaunchedEffect(request) {
+            if (request == null) return@LaunchedEffect
+            try {
+                val address = withContext(Dispatchers.IO) { PhoneLink.lanAddress(this@MainActivity) }
+                if (phoneRequest !== request || screen != "phone" || !hasWindowFocus()) return@LaunchedEffect
+                val session = PhoneLink(address) { value ->
+                    runOnUiThread {
+                        if (phoneRequest === request && screen == "phone" && hasWindowFocus()) {
+                            if (phoneTarget == "source") {
+                                sourceUrl = value
+                                sourceMode = "url"
+                                candidate = null
+                            } else epgDraft = value
+                            back()
+                            panelFocus[phoneTarget] = if (phoneTarget == "source") "validate" else "epg-save"
+                            message = tr("url_received_from_your_phone_check_it_before_saving")
+                        }
+                    }
+                }
+                phoneSeconds = session.remainingSeconds
+                phoneSession = session
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                closePhone()
+                error = safeError(e)
             }
-        }}}
-        phoneSession=session;phoneSeconds=session.remainingSeconds;openPanel("phone");session.start()
-    }}
-    @Composable private fun PhoneScreen(){
-        val session=phoneSession
-        LaunchedEffect(session){while(session!=null&&phoneSession===session){phoneSeconds=session.remainingSeconds;if(phoneSeconds==0L){session.close();break};delay(1000)}}
+        }
+        val session = phoneSession
         Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(T.pad)){
             if(session!=null&&phoneSeconds>0)Column(verticalArrangement=Arrangement.spacedBy(T.small)){
                 val bitmap=remember(session){val matrix=QRCodeWriter().encode(session.url,BarcodeFormat.QR_CODE,T.qrPixels,T.qrPixels);Bitmap.createBitmap(T.qrPixels,T.qrPixels,Bitmap.Config.ARGB_8888).apply{for(y in 0 until height)for(x in 0 until width)setPixel(x,y,if(matrix[x,y])android.graphics.Color.BLACK else android.graphics.Color.WHITE)}}
+                DisposableEffect(session) {
+                    session.start()
+                    onDispose { session.close() }
+                }
+                LaunchedEffect(session) {
+                    while (phoneSession === session) {
+                        phoneSeconds = session.remainingSeconds
+                        if (phoneSeconds == 0L) { closePhone(); break }
+                        delay(1000)
+                    }
+                }
                 Image(bitmap.asImageBitmap(),tr("qr_code_for_sending_a_url"),Modifier.size(T.qrSize).testTag("phone-qr"))
                 Text(session.url.substringBeforeLast('/'),Modifier.width(T.qrSize),color=T.muted,fontSize=T.micro)
             }
             Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(T.small)){
-                Caption(tr("scan_the_qr_code_with_your_phone_camera_your_phone_and_tv_must_be_on_t"))
-                if(session!=null&&phoneSeconds>0)Caption(tr("remaining_one_submission", phoneSeconds/60, (phoneSeconds%60).toString().padStart(2,'0')))else Caption(tr("session_expired_open_a_new_qr_code"))
+                Caption(tr("phone_privacy"))
+                if(session!=null&&phoneSeconds>0)Caption(tr("remaining_one_submission", phoneSeconds/60, (phoneSeconds%60).toString().padStart(2,'0')))else if(request==null) Caption(tr("session_expired_open_a_new_qr_code"))
                 Action(tr("close"),key="phone-close"){back()}
-                Action(tr("new_qr_code"),key="phone-renew",enabled=!busy){closePhone();screen=phoneTarget;panelStack.removeAll{it==phoneTarget};openPhone(phoneTarget)}
+                Action(tr("new_qr_code"),key="phone-renew",enabled=!busy){openPhone(phoneTarget)}
             }
         }
     }
@@ -865,15 +888,11 @@ class MainActivity : ComponentActivity() {
             "search" -> if(searchBack?.invoke()!=true){rememberSearch();guideSearch.returnToResults=false;query="";screen=if(panelStack.isNotEmpty())panelStack.removeAt(panelStack.lastIndex)else "main";error="";message=""}
             "reminders" -> if(reminderBack?.invoke()==true){}else if(reminderSidebarFocused){panelStack.clear();backgroundScreen="guide";screen="guide"}else{reminderNavRevision++}
             "groups" -> {panelFocus["main"]="main-tv";showMainMenu()}
-            "main" -> {
-                if(exitConfirmation.press(SystemClock.elapsedRealtime()))finish()
-                else {exitHint=true;exitHintRevision++}
-            }
+            "main" -> finish()
             else -> {
                 if(screen=="restorePassword"){password="";restoreBytes?.fill(0);restoreBytes=null}
-                if(screen=="restoreConfirm"||screen=="files"){restoreState=null;reviewingBackup=false}
+                if(screen in listOf("restoreConfirm","files","backupBrowser")){restoreState=null;reviewingLocalBackup=false}
                 if(screen=="source")candidate=null
-                if(screen=="phone")closePhone()
                 screen=if(panelStack.isNotEmpty())panelStack.removeAt(panelStack.lastIndex)else backgroundScreen
                 error="";message="";interaction++
             }
@@ -897,7 +916,6 @@ class MainActivity : ComponentActivity() {
             if(event.action==AndroidKey.ACTION_UP&&!event.isCanceled)onBackPressedDispatcher.onBackPressed()
             return true
         }
-        if(event.action==AndroidKey.ACTION_DOWN && event.keyCode!=AndroidKey.KEYCODE_BACK){exitConfirmation.reset();exitHint=false}
         if(screen in listOf("groups","main") && event.keyCode in listOf(AndroidKey.KEYCODE_DPAD_LEFT,AndroidKey.KEYCODE_DPAD_RIGHT)){
             if(event.action==AndroidKey.ACTION_DOWN && event.repeatCount==0){
                 if(screen=="groups"){
@@ -915,6 +933,22 @@ class MainActivity : ComponentActivity() {
                 AndroidKey.KEYCODE_MEDIA_PLAY_PAUSE,AndroidKey.KEYCODE_MEDIA_STOP->recentHud=false
                 else->return false
             }
+        }
+        if (event.keyCode == hiddenHudKey) {
+            if (event.action == AndroidKey.ACTION_UP) hiddenHudKey = null
+            return true
+        }
+        if (screen == "player" && !controls && ::player.isInitialized && event.action == AndroidKey.ACTION_DOWN &&
+            event.keyCode in listOf(AndroidKey.KEYCODE_DPAD_CENTER, AndroidKey.KEYCODE_ENTER, AndroidKey.KEYCODE_DPAD_LEFT, AndroidKey.KEYCODE_DPAD_RIGHT)) {
+            hiddenHudKey = event.keyCode
+            controls = true
+            hudFocus = "player-pause"
+            interaction++
+            when (event.keyCode) {
+                AndroidKey.KEYCODE_DPAD_LEFT -> if ("player-rewind" in hudKeys()) seekBy(-5000)
+                AndroidKey.KEYCODE_DPAD_RIGHT -> if ("player-forward" in hudKeys()) seekBy(5000)
+            }
+            return true
         }
         if(screen=="player" && event.keyCode==AndroidKey.KEYCODE_DPAD_DOWN){
             if(event.action==AndroidKey.ACTION_DOWN && event.repeatCount==0){
@@ -1015,34 +1049,83 @@ class MainActivity : ComponentActivity() {
         selectedChannel=data.channels.firstOrNull()?.id.orEmpty();group=BuiltinGroups.ALL;query="";recentOrder.enter(false,data.history)
         returnTo("playlists")
     }}
-    private fun chooseDocument(purpose:String) = withFileAccess {
-        filePurpose=purpose;previousScreen=screen;error="";reviewingBackup=false;restoreState=null
+    private fun chooseDocument(purpose: String) {
+        filePurpose = purpose
+        previousScreen = screen
+        restoreState = null
         openPanel("files")
+        if (purpose == "playlist") pickDocument()
     }
-    private fun readDocument(uri:Uri){work {
-        val bytes=withContext(Dispatchers.IO){SourceIO.read(contentResolver.openInputStream(uri)?:throw UserError(tr("could_not_open_the_file")),if(filePurpose=="playlist")SourceIO.MAX_PLAYLIST else SourceIO.MAX_STATE+60)}
-        // Keep the browser visible until validation succeeds, so errors also appear on first launch.
-        if(filePurpose=="playlist"){
-            candidate=withContext(Dispatchers.Default){parseSource(bytes)}
-            chosenName=uri.lastPathSegment?.substringAfterLast('/')?:tr("file")
-            if(panelStack.lastOrNull()==previousScreen)panelStack.removeAt(panelStack.lastIndex)
-            screen=previousScreen
-        } else {
-            password="";restoreState=null
-            val encrypted=BackupFile.needsPassword(bytes)
-            if(encrypted)restoreBytes=bytes else restoreState=withContext(Dispatchers.Default){BackupFile.decode(bytes)}
-            if(encrypted){
-                if(panelStack.lastOrNull()==previousScreen)panelStack.removeAt(panelStack.lastIndex)
-                screen=previousScreen
-                openPanel("restorePassword")
+    private fun documentPickers(): List<Intent> = buildList {
+        for (action in listOf(Intent.ACTION_OPEN_DOCUMENT, Intent.ACTION_GET_CONTENT)) {
+            // A wildcard GET_CONTENT can be intercepted by the system photo picker on TV.
+            val mime = if (action == Intent.ACTION_OPEN_DOCUMENT) "*/*" else "application/octet-stream"
+            val intent = Intent(action).addCategory(Intent.CATEGORY_OPENABLE).setType(mime)
+            if (filePurpose == "playlist" && action == Intent.ACTION_GET_CONTENT) {
+                intent.putExtra(Intent.EXTRA_MIME_TYPES, arrayOf(mime, "audio/x-mpegurl", "application/vnd.apple.mpegurl", "text/plain"))
             }
-            // Unencrypted backups stay in the browser: validation and confirmation share one panel.
+            val handlers = packageManager.queryIntentActivities(intent, android.content.pm.PackageManager.MATCH_DEFAULT_ONLY)
+                .filter { it.activityInfo.packageName != "com.android.tv.frameworkpackagestubs" }
+            if (handlers.isEmpty()) continue
+            if (handlers.size == 1) intent.setPackage(handlers.single().activityInfo.packageName)
+            add(intent)
         }
-    }}
-    private fun readFile(file:File){
-        if(busy)return
-        restoreState=null;reviewingBackup=filePurpose=="backup"
-        readDocument(Uri.fromFile(file));chosenName=file.name
+    }
+    private fun pickDocument() {
+        for (intent in documentPickers()) {
+            try {
+                importPicker.launch(intent)
+                return
+            } catch (_: android.content.ActivityNotFoundException) {
+                // Some TV firmware ships without DocumentsUI.
+            }
+        }
+        error = tr(if (filePurpose == "playlist") "no_picker_playlist" else "no_picker_backup")
+    }
+    private fun readDocument(uri: Uri) {
+        val playlist = filePurpose == "playlist"
+        work {
+            val bytes = withContext(Dispatchers.IO) {
+                SourceIO.read(contentResolver.openInputStream(uri) ?: throw UserError(tr("could_not_open_the_file")),
+                    if (playlist) SourceIO.MAX_PLAYLIST else SourceIO.MAX_STATE + 60)
+            }
+            if (playlist) {
+                candidate = withContext(Dispatchers.Default) { parseSource(bytes) }
+                chosenName = withContext(Dispatchers.IO) { runCatching { ScopedDocuments.name(contentResolver, uri) }.getOrNull() } ?: tr("file")
+                returnTo(previousScreen)
+            } else {
+                password = ""
+                val encrypted = BackupFile.needsPassword(bytes)
+                if (encrypted) restoreBytes = bytes else restoreState = try {
+                    withContext(Dispatchers.Default) { BackupFile.decode(bytes) }
+                } finally { bytes.fill(0) }
+                if (encrypted) {
+                    reviewingLocalBackup = false
+                    openPanel("restorePassword")
+                } else if (screen != "backupBrowser") openPanel("restoreConfirm")
+            }
+        }
+    }
+    @Composable private fun DocumentsScreen() {
+        val restore = filePurpose == "backup"
+        val backups by produceState(emptyList<ScopedDocument>(), restore) {
+            if (restore) value = withContext(Dispatchers.IO) { ScopedDocuments.backups(contentResolver) }
+        }
+        Setting(tr("choose_file_m275"), "document-picker") {
+            if (restore) {
+                reviewingLocalBackup = false
+                openPanel("backupBrowser")
+            } else pickDocument()
+        }
+        if (restore && remember { documentPickers().isNotEmpty() })
+            Setting(tr("backup_system_picker"), "system-picker") { pickDocument() }
+        if (restore) {
+            Caption(tr("backup_locations"))
+            backups.forEach { file ->
+                Setting(file.name, "backup-file:${file.uri.lastPathSegment}") { readDocument(file.uri) }
+            }
+        }
+        Action(tr("cancel"), key="file-close") { back() }
     }
     private fun paste(){
         val manager=getSystemService(CLIPBOARD_SERVICE)as ClipboardManager
@@ -1061,9 +1144,9 @@ class MainActivity : ComponentActivity() {
         epgRevision++
         message=tr("playlist_updated_channels",updated.channels.size)
     }}
-    private fun startExport() = withFileAccess { exportBackup() }
     private fun exportBackup(){work {
-        exportBytes=stateLock.withLock{val snapshot=data;withContext(Dispatchers.IO){BackupFile.encode(snapshot)}}
+        val snapshot = data
+        exportBytes = withContext(Dispatchers.Default) { BackupFile.encode(snapshot) }
         val name="TVWave-${SimpleDateFormat("yyyyMMdd-HHmmss",Locale.ROOT).format(Date())}.${BackupFile.EXTENSION}"
         val intent=Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("application/octet-stream")
         if(Build.VERSION.SDK_INT<29) {
@@ -1074,7 +1157,10 @@ class MainActivity : ComponentActivity() {
                 put(MediaStore.MediaColumns.DISPLAY_NAME,name);put(MediaStore.MediaColumns.MIME_TYPE,"application/octet-stream");put(MediaStore.MediaColumns.RELATIVE_PATH,"Download/TVWave");put(MediaStore.MediaColumns.IS_PENDING,1)
             })?:throw UserError(tr("could_not_create_a_file_in_downloads"))
             writeAndVerify(uri)
-            contentResolver.update(uri,ContentValues().apply{put(MediaStore.MediaColumns.IS_PENDING,0)},null,null)
+            try {
+                if (contentResolver.update(uri,ContentValues().apply{put(MediaStore.MediaColumns.IS_PENDING,0)},null,null) != 1)
+                    throw UserError(tr("cannot_write_to_this_file"))
+            } catch (e: Exception) { runCatching { contentResolver.delete(uri,null,null) }; throw e }
             message=tr("backup_checked_and_saved_download_tvwave_copy_it_to_a_usb_drive_or_com", name)
         }
     }}
@@ -1087,7 +1173,7 @@ class MainActivity : ComponentActivity() {
         }}catch(e:Exception){runCatching{contentResolver.delete(uri,null,null)};throw e}
         finally{bytes.fill(0);exportBytes=null}
     }
-    private fun saveExport(uri:Uri){work{writeAndVerify(uri);message=tr("backup_saved_and_verified_no_password_needed_to_restore_it")}}
+    private fun saveExport(uri:Uri){work{writeAndVerify(uri);message=tr("backup_verified")}}
     private fun decryptBackup(){work {
         val bytes=restoreBytes?:throw UserError(tr("choose_a_backup_file"));val pass=password.toCharArray()
         restoreState=try{withContext(Dispatchers.Default){val plain=BackupCrypto.decrypt(bytes,pass);try{StateCodec.decode(plain)}finally{plain.fill(0)}}}finally{pass.fill('\u0000')}
@@ -1119,13 +1205,18 @@ class MainActivity : ComponentActivity() {
             repeat(6){i->Text(timeLabel(timelineStart()+i*1800000L),Modifier.weight(1f),color=T.muted,fontSize=T.micro,maxLines=1)}
         }
     }
-    @Composable private fun ProgrammeCells(c:Channel,focused:Boolean,active:Boolean,modifier:Modifier){
-        val from=timelineStart();val until=from+10800000L
+    @Composable private fun ProgrammeCells(c:Channel,focused:Boolean,active:Boolean,modifier:Modifier,loadedGrid:LoadedGuideGrid?){
+        val from=timelineStart();val until=from+GuideGridWindow.SCREEN
         val entries=epgRows[c.id].orEmpty().filter{it.end>from&&it.start<until}
         val selected=programme(c.id,guideTime.takeIf{it>0}?:nowTime)
         BoxWithConstraints(modifier.clipToBounds().background(T.surface)){
             val width=maxWidth
-            if(entries.isEmpty()) {
+            if(entries.isEmpty() && data.sources.isNotEmpty() && loadedGrid?.covers(c.id,from,until)!=true) {
+                // No verdict yet for this channel and viewport. Keep the focus position while reading.
+                Box(Modifier.fillMaxSize().then(focusSurface(focused)).padding(horizontal=T.small),contentAlignment=Alignment.CenterStart){
+                    Box(Modifier.fillMaxWidth(.24f).height(T.line).background(if(focused) T.onAccent else T.border))
+                }
+            } else if(entries.isEmpty()) {
                 val assignable = canAssignGuide(c.id)
                 val action = if(assignable) Modifier.testTag("guide-assign:${c.id}")
                     .focusProperties{canFocus=false}.clickable(enabled=active){openGuideMatch(c.id)} else Modifier
@@ -1135,8 +1226,8 @@ class MainActivity : ComponentActivity() {
                 }
             }
             for(p in entries){
-                val x=width*((maxOf(p.start,from)-from).toFloat()/10800000L)
-                val w=width*((minOf(p.end,until)-maxOf(p.start,from)).toFloat()/10800000L)
+                val x=width*((maxOf(p.start,from)-from).toFloat()/GuideGridWindow.SCREEN)
+                val w=width*((minOf(p.end,until)-maxOf(p.start,from)).toFloat()/GuideGridWindow.SCREEN)
                 val chosen=focused&&p.start==selected?.start
                 Box(Modifier.offset(x=x).width(w).fillMaxHeight().then(focusSurface(chosen)).border(T.line,T.bg)
                     .archiveOutline(programmeHasArchive(c,p),if(chosen)T.onAccent else T.muted)
@@ -1144,14 +1235,15 @@ class MainActivity : ComponentActivity() {
                     Text(p.title,color=if(chosen)T.onAccent else T.text,fontSize=T.channelName,lineHeight=T.channelLine,maxLines=2,overflow=TextOverflow.Ellipsis)
                 }
             }
-            if(entries.isNotEmpty() && nowTime in from until until)Box(Modifier.offset(x=width*((nowTime-from).toFloat()/10800000L)).width(T.focusLine).fillMaxHeight().background(T.danger))
+            if(entries.isNotEmpty() && nowTime in from until until)Box(Modifier.offset(x=width*((nowTime-from).toFloat()/GuideGridWindow.SCREEN)).width(T.focusLine).fillMaxHeight().background(T.danger))
         }
     }
     private fun returnTo(page:String){while(panelStack.isNotEmpty()){if(panelStack.removeAt(panelStack.lastIndex)==page)break};screen=page;panelFocus.remove(page)}
-    private fun updateEpg(requested:List<EpgSource> = data.sources){
+    private fun updateEpg(requested:List<EpgSource> = data.sources, automatic:Boolean=false){
         if(requested.isEmpty())return
         try {
-            EpgUpdateService.enqueue(this,requested.map{it.id})
+            EpgUpdateService.enqueue(this,requested.map{it.id},automatic)
+            if (automatic) return
             epgUpdating=true;epgStatus=tr("downloading_programme_guide")
         } catch(e:Exception){epgUpdating=false;epgStatus=tr("could_not_start_the_update_try_again_in_settings")}
     }
@@ -1474,9 +1566,9 @@ class MainActivity : ComponentActivity() {
     private fun programmeStatus(p:Programme)=when{p.start>nowTime->tr("up_next");p.end<=nowTime->tr("finished");else->tr("live_now")}
     private fun panelTitle(page:String)=when(page){
         "timeshift"->tr("timeshift");"updates"->tr("update_title")
-        "epgOrder"->tr("guide_priority");"epgOffset"->tr("epg_time_offset");"playlistEpg"->tr("programme_guide_source");"phone"->tr("url_from_phone");"settings"->tr("settings");"playlists"->tr("playlists");"source"->if(editingPlaylist==null)tr("new_playlist")else tr("edit_playlist");"files"->tr("choose_file")
+        "epgOrder"->tr("guide_priority");"epgOffset"->tr("epg_time_offset");"playlistEpg"->tr("programme_guide_source");"phone"->tr("url_from_phone");"settings"->tr("settings");"playlists"->tr("playlists");"source"->if(editingPlaylist==null)tr("new_playlist")else tr("edit_playlist");"files"->tr("choose_file");"privacy"->tr("privacy_title")
         "reminderTimes"->tr("reminder_times");"language"->tr("language");"appearance"->tr("appearance");"playback"->tr("playback");"audio"->tr("audio");"remote"->tr("remote_control")
-        "startup"->tr("on_startup");"backup"->tr("backup");"restorePassword"->tr("legacy_backup");"restoreConfirm"->tr("restore_data")
+        "startup"->tr("on_startup");"backup"->tr("backup");"restorePassword"->tr("protected_backup");"restoreConfirm"->tr("restore_data")
         "more"->tr("more");"search"->tr("search");"epg"->tr("programme_guides")
         "epgEdit"->if(epgSourceId.isEmpty())tr("add_programme_guide")else tr("edit_programme_guide")
         "epgMenu"->tr("epg_source");"epgDelete"->tr("delete_source");"epgInterval"->tr("update_every")
@@ -1486,7 +1578,7 @@ class MainActivity : ComponentActivity() {
     private fun defaultFocus(page:String=screen):String=when(page){
         "timeshift"->"timeshift-enabled";"updates"->"update-action"
         "epgOrder"->epgOrder.firstOrNull()?.let{"epg-move:${it.id}"}.orEmpty();"epgOffset"->"offset-reset";"playlistEpg"->"playlist-epg-auto";"phone"->"phone-close";"settings"->"playlists";"playlists"->data.playlists.firstOrNull()?.let{"playlist:${it.id}"}?:"add";"source"->if(candidate!=null)"source-add"else "source-url"
-        "files"->"file-close"
+        "files"->"document-picker";"privacy"->"privacy-next"
         "reminderTimes"->"reminder-minute:5";"language"->"language:${L10n.language}";"appearance"->"font-size";"playback","audio"->"audio-language";"startup"->"resume";"backup"->if(loadFailed)"restore"else "export"
         "restorePassword"->"legacy-open";"restoreConfirm"->"restore-apply";"more"->"pause";"search"->"search-input"
         "epg"->data.sources.firstOrNull()?.let{"epg-source:${it.id}"}?:"epg-add"
@@ -1526,7 +1618,7 @@ class MainActivity : ComponentActivity() {
             return
         }
         // Scale dp and sp together. Keep the persisted fontPercent key for existing backups.
-        CompositionLocalProvider(LocalDensity provides Density(density.density*fontPercent/100f,density.fontScale)){AppContent();FileAccessDialog()}
+        CompositionLocalProvider(LocalDensity provides Density(density.density*fontPercent/100f,density.fontScale)){AppContent()}
     }
     @Composable private fun AppContent(){
         val rootFocus=remember{FocusRequester()}
@@ -1575,33 +1667,43 @@ class MainActivity : ComponentActivity() {
         }
         LaunchedEffect(loaded,data.sources,data.epgAutoUpdate,data.epgIntervalHours){
             while(loaded&&data.sources.isNotEmpty()&&data.epgAutoUpdate){
-                if(!epgUpdating&&lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)){val pending=data.sources.filter{val updated=withContext(Dispatchers.IO){EpgCache.lastUpdated(repository.readableDatabase,it)};updated==0L||System.currentTimeMillis()-updated>data.epgIntervalHours*3600000L};if(pending.isNotEmpty())updateEpg(pending)}
+                if(!epgUpdating&&lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)){val pending=data.sources.filter{val updated=withContext(Dispatchers.IO){EpgCache.lastUpdated(repository.readableDatabase,it)};updated==0L||System.currentTimeMillis()-updated>data.epgIntervalHours*3600000L};if(pending.isNotEmpty())updateEpg(pending,automatic=true)}
                 delay(60000)
             }
         }
         LaunchedEffect(matchSource,epgRevision){matchCatalog=if(matchSource.isEmpty())emptyList()else withContext(Dispatchers.IO){EpgCache.catalog(repository.readableDatabase,matchSource)}}
-        LaunchedEffect(loaded,data.sources,data.epgBindings,data.epgOffsets,data.playlistEpgSources,epgRevision,selectedChannel,group,query,nowTime/60000,guideTime,playing?.id,visibleGuideRows){
+        val gridWindow by remember { derivedStateOf { GuideGridWindow.at(guideTime.takeIf { it>0 } ?: nowTime) } }
+        var loadedGrid by remember(data.playlists,data.sources,data.epgBindings,data.epgOffsets,data.playlistEpgSources,epgRevision) {
+            mutableStateOf<LoadedGuideGrid?>(null)
+        }
+        LaunchedEffect(loaded,data.playlists,data.sources,data.epgBindings,data.epgOffsets,data.playlistEpgSources,epgRevision,selectedChannel,group,query,nowTime/60000,gridWindow,playing?.id,visibleGuideRows){
             if(loaded){
                 val list=filtered();val index=list.indexOfFirst{it.id==selectedChannel}.coerceAtLeast(0)
                 val around=maxOf(6,visibleGuideRows)
                 val start=(index-around).coerceAtLeast(0)
                 val end=(start+around*2+2).coerceAtMost(list.size)
-                val ids=(list.subList(start,end).map{it.id}+listOfNotNull(playing?.id)).distinct()
-                val from=EpgRetention.cutoff(nowTime)
-                epgRows=withContext(Dispatchers.IO){
-                    if(data.sources.isEmpty())emptyMap()
-                    else ids.associateWith{id->
-                        val pivot=guideTime.takeIf{it>0}?:nowTime
-                        val offset=data.epgOffsets[id]?:0
-                        val window=if(id==selectedChannel)
-                            EpgCache.guideWindow(repository.readableDatabase,id,from,pivot,offset)
-                        else repository.schedule(id,maxOf(from,pivot-3600000L),pivot+4*3600000L,300,offset)
-                        if(id==playing?.id && kotlin.math.abs(pivot-nowTime)>3600000L){
-                            val live=repository.schedule(id,nowTime-3600000L,nowTime+4*3600000L,300,offset)
-                            (window+live).distinctBy{it.start}.sortedBy{it.start}
-                        }else window
+                val selected=selectedChannel
+                val liveChannel=playing?.id
+                val ids=(list.subList(start,end).map{it.id}+listOfNotNull(liveChannel)).distinct()
+                val window=gridWindow
+                val now=nowTime
+                val pivot=guideTime.takeIf{it>0}?:now
+                val oldest=EpgRetention.cutoff(now)
+                val offsets=data.epgOffsets
+                val schedules=if(data.sources.isEmpty())emptyMap() else withContext(Dispatchers.IO){
+                    ids.associateWith { id ->
+                        ensureActive()
+                        val offset=offsets[id]?:0
+                        val grid=repository.gridSchedule(id,maxOf(oldest,window.from),window.until,offset)
+                        // Preserve remote neighbours across gaps and the on-air programme when browsing another day.
+                        val neighbours=if(id==selected) EpgCache.guideWindow(repository.readableDatabase,id,oldest,pivot,offset) else emptyList()
+                        val live=if(id==liveChannel && !window.covers(now,now+1))
+                            repository.schedule(id,now-3600000L,now+4*3600000L,300,offset) else emptyList()
+                        if(neighbours.isEmpty()&&live.isEmpty())grid else (grid+neighbours+live).distinctBy{it.start}.sortedBy{it.start}
                     }
                 }
+                epgRows=schedules
+                loadedGrid=LoadedGuideGrid(window,ids.toSet())
             }
         }
         LaunchedEffect(archiveSession){
@@ -1619,7 +1721,6 @@ class MainActivity : ComponentActivity() {
         MaterialTheme(colorScheme=darkColorScheme(background=T.bg,surface=T.surface,onBackground=T.text,onSurface=T.text,primary=T.accent,onPrimary=T.onAccent,error=T.danger)) {
             BackHandler{back()}
             ArchiveDialogs()
-            LaunchedEffect(exitHintRevision){if(exitHint){delay(ExitConfirmation.WINDOW_MS);exitHint=false;exitConfirmation.reset()}}
             LaunchedEffect(busy){busySeconds=0;while(busy){delay(1000);busySeconds++}}
             LaunchedEffect(screen,controls,playback,interaction,seekDraft,pendingProgramme,archiveEnded,diagnosticsOpen){if(screen=="player"&&controls&&playback=="playing"&&seekDraft==null&&pendingProgramme==null&&!archiveEnded){delay(3000);controls=false}}
             LaunchedEffect(message){if(message.isNotEmpty()&&screen in listOf("guide","player","details","browse","search")){delay(4500);message=""}}
@@ -1656,7 +1757,7 @@ class MainActivity : ComponentActivity() {
                     val width=if(reminderTransition)targetWidth else animatedWidth
                     val height=if(reminderTransition)targetHeight else animatedHeight
                     val radius by animateDpAsState(if(full)0.dp else T.previewRadius,motion,label="video-radius")
-                    if(base=="details")ProgrammeDetails()else if(base=="reminders")RemindersPage()else if(!full)Guide(active=!overlay)
+                    if(base=="details")ProgrammeDetails()else if(base=="reminders")RemindersPage()else if(!full)Guide(active=!overlay,loadedGrid=loadedGrid)
                     // One PlayerView and one video surface survive preview/fullscreen transitions.
                     if(playing!=null)Box(Modifier.offset(x=x,y=y).size(width,height).clip(RoundedCornerShape(radius))){
                         Video(Modifier.fillMaxSize())
@@ -1724,8 +1825,8 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
-                if(exitHint || (!overlay||screen=="search")&&message.isNotEmpty()) {
-                    Text(if(exitHint)tr("press_back_twice_to_exit")else message,Modifier.align(Alignment.BottomCenter).padding(bottom=T.footerSpace).background(T.raised,RoundedCornerShape(T.radius)).padding(T.gap),color=T.text,fontSize=T.caption)
+                if((!overlay||screen=="search")&&message.isNotEmpty()) {
+                    Text(message,Modifier.align(Alignment.BottomCenter).padding(bottom=T.footerSpace).background(T.raised,RoundedCornerShape(T.radius)).padding(T.gap),color=T.text,fontSize=T.caption)
                 }
             }
         }
@@ -1756,14 +1857,19 @@ class MainActivity : ComponentActivity() {
         if(page=="source" && key=="source-add" && candidate!=null && interactive){
             LaunchedEffect(requester){requester.requestFocus()}
         }
-        LaunchedEffect(page,key,interactive,if(page=="epg")epgUpdating else false){
+        val needsRemoteFocus = page in listOf("backup", "files", "restoreConfirm", "restorePassword", "privacy")
+        val windowReady = !needsRemoteFocus || LocalWindowInfo.current.isWindowFocused
+        val inputMode = androidx.compose.ui.platform.LocalInputModeManager.current
+        LaunchedEffect(page,key,interactive,windowReady,if(page=="epg")epgUpdating else false){
             val wanted=when{
                 page=="epg"&&epgUpdating&&panelFocus[page]=="epg-update"->"epg-cancel"
                 page=="epg"&&!epgUpdating&&panelFocus[page]=="epg-cancel"->"epg-update"
                 page=="source"&&candidate!=null->defaultFocus(page)
                 else->panelFocus[page]?:defaultFocus(page)
             }
-            if(key==wanted&&interactive&&page !in listOf("reminders","search")){
+            if(key==wanted&&interactive&&windowReady&&page !in listOf("reminders","search")){
+                // Android pickers and the on-screen keyboard can return the TV to touch mode.
+                if (needsRemoteFocus) inputMode.requestInputMode(androidx.compose.ui.input.InputMode.Keyboard)
                 // Lazy items and animated panels may be placed a frame later.
                 repeat(5){delay(60);if(runCatching{requester.requestFocus()}.getOrDefault(false))return@LaunchedEffect}
             }
@@ -1830,7 +1936,7 @@ class MainActivity : ComponentActivity() {
     @Composable private fun Video(modifier:Modifier){
         AndroidView(factory={ctx->(LayoutInflater.from(ctx).inflate(if(android.os.Build.HARDWARE.contains("amlogic",ignoreCase=true))R.layout.video_surface_native else R.layout.video_surface,null) as PlayerView).apply{useController=false;this.player=this@MainActivity.player;isFocusable=false;isFocusableInTouchMode=false;setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)}},modifier=modifier,onRelease={it.player=null})
     }
-    @Composable private fun Guide(active:Boolean){
+    @Composable private fun Guide(active:Boolean,loadedGrid:LoadedGuideGrid?){
         val visible=remember(data,group,query){filtered()};val list=rememberLazyListState();val root=remember{FocusRequester()}
         val emptyAction=remember{FocusRequester()}
         val inputMode=androidx.compose.ui.platform.LocalInputModeManager.current
@@ -1872,6 +1978,9 @@ class MainActivity : ComponentActivity() {
                         Action(tr("from_phone_via_qr"),key="welcome-phone",enabled=active&&!busy){newPhonePlaylist()}
                         Action(tr("settings"),key="welcome-settings",enabled=active){openPanel("settings")}
                     }
+                    if(active){
+                        Action(tr("privacy_title"),key="welcome-privacy"){openPanel("privacy")}
+                    }
                 }
             }else{
                 Box(Modifier.offset(x=T.safe,y=T.previewTop).width(previewWidth).height(T.previewHeight).clip(RoundedCornerShape(T.previewRadius)).background(T.surface)){
@@ -1879,10 +1988,16 @@ class MainActivity : ComponentActivity() {
                     if(playing!=null)Text(tr("watching", playing?.name),Modifier.align(Alignment.BottomStart).padding(T.small).background(T.bg,RoundedCornerShape(T.radius)).padding(horizontal=T.small,vertical=T.tiny),color=T.text,fontSize=T.micro,maxLines=1,overflow=TextOverflow.Ellipsis)
                 }
                 Column(Modifier.offset(x=T.safe+previewWidth+T.pad,y=T.previewTop+T.tiny).width(contentWidth-previewWidth-T.pad).height(T.previewHeight),verticalArrangement=Arrangement.spacedBy(T.small)){
-                    val programme=programme(selected?.id,guideTime.takeIf{it>0}?:nowTime)
-                    Text("${selected?.name?:group} · ${programme?.let{timeRange(it)}?:tr("now")}",color=T.muted,fontSize=T.caption,maxLines=1,overflow=TextOverflow.Ellipsis)
-                    Text(programme?.title?:missingEpg(selected?.id),modifier=Modifier.testTag("guide-programme-title"),color=T.text,fontSize=T.title,lineHeight=(T.title)*1.2f,fontWeight=FontWeight.SemiBold,maxLines=if(fontPercent>110)1 else 2,overflow=TextOverflow.Ellipsis)
-                    Text(programme?.description?.ifEmpty{tr("no_description")}?:if(data.sources.isEmpty())tr("add_xmltv_in_programme_guide_settings")else tr("no_programme_for_this_channel_at_the_selected_time"),modifier=Modifier.weight(1f,fill=false),color=T.muted,fontSize=T.description,maxLines=3,overflow=TextOverflow.Ellipsis)
+                    val time=guideTime.takeIf{it>0}?:nowTime
+                    val programme=programme(selected?.id,time)
+                    val pending=programme==null && data.sources.isNotEmpty() && loadedGrid?.covers(selected?.id,time,time+1)!=true
+                    Text("${selected?.name?:group} · ${programme?.let{timeRange(it)}?:if(guideTime>0)timeLabel(time) else tr("now")}",color=T.muted,fontSize=T.caption,maxLines=1,overflow=TextOverflow.Ellipsis)
+                    Text(programme?.title?:if(pending)tr("opening_schedule")else missingEpg(selected?.id),modifier=Modifier.testTag("guide-programme-title"),color=T.text,fontSize=T.title,lineHeight=(T.title)*1.2f,fontWeight=FontWeight.SemiBold,maxLines=if(fontPercent>110)1 else 2,overflow=TextOverflow.Ellipsis)
+                    Text(programme?.description?.ifEmpty{tr("no_description")}?:when {
+                        pending -> ""
+                        data.sources.isEmpty() -> tr("add_xmltv_in_programme_guide_settings")
+                        else -> tr("no_programme_for_this_channel_at_the_selected_time")
+                    },modifier=Modifier.weight(1f,fill=false),color=T.muted,fontSize=T.description,maxLines=3,overflow=TextOverflow.Ellipsis)
                     Text(when(playback){"buffering"->tr("connecting_m225");"error"->recoveryStatus.ifEmpty{playbackError};"paused"->tr("pause");else->tr("live_tv")},Modifier.background(T.raised,RoundedCornerShape(T.radius)).padding(horizontal=T.small,vertical=T.tiny),color=if(playback=="error")T.danger else T.text,fontSize=T.micro)
                 }
                 // Leave room for the focus outline to the left of the preview/number baseline.
@@ -1907,7 +2022,7 @@ class MainActivity : ComponentActivity() {
                                         if(c.id==playing?.id||c.id in data.favourites)Text(if(c.id==playing?.id)"●"else"★",color=color,fontSize=T.micro)
                                     }
                                 }
-                                ProgrammeCells(c,cellFocused&&guideZone==1,active,Modifier.weight(1f).fillMaxHeight())
+                                ProgrammeCells(c,cellFocused&&guideZone==1,active,Modifier.weight(1f).fillMaxHeight(),loadedGrid)
                             }
                         }
                     }
@@ -2041,13 +2156,23 @@ class MainActivity : ComponentActivity() {
     }
     @Composable private fun BoxScope.Drawer(){
         val page=LocalPanelPage.current?:screen
-        if(page=="files"){
-            FileBrowser(playlist=filePurpose=="playlist",active=screen=="files",error=error,busy=busy,
-                reviewing=reviewingBackup,verified=restoreState!=null,
-                reviewContent={if(restoreState!=null)RestoreConfirm(actions=false)},
-                onSelection={reviewingBackup=false;restoreState=null;error=""},
-                onRestore=::applyRestore,onCancelReview={reviewingBackup=false;restoreState=null;error=""},
-                onFile={if(!busy)readFile(it)},onClose=::back)
+        if (page == "backupBrowser") {
+            fun clearReview() {
+                reviewingLocalBackup = false
+                restoreState = null
+                error = ""
+            }
+            FileBrowser(playlist=false, active=screen==page, error=error, busy=busy,
+                reviewing=reviewingLocalBackup, verified=restoreState!=null,
+                reviewContent={ RestoreConfirm(actions=false) },
+                onSelection=::clearReview, onCancelReview=::clearReview, onRestore=::applyRestore,
+                onFile={ file ->
+                    if (!busy) {
+                        clearReview()
+                        reviewingLocalBackup = true
+                        readDocument(Uri.fromFile(file))
+                    }
+                }, onClose=::back)
             return
         }
         Column(Modifier.align(Alignment.CenterEnd).fillMaxHeight().fillMaxWidth(if(page=="phone")T.phoneDrawerFraction else if(page in listOf("appearance","timeshift","guideMatch")).5f else if(page=="updates").46f else T.drawerFraction).background(T.surface)
@@ -2081,6 +2206,8 @@ class MainActivity : ComponentActivity() {
                         "startup"->{Caption(tr("the_tv_guide_opens_on_startup_you_can_also_play_the_last_channel_in_th"));ToggleSetting(tr("last_channel"),"resume",data.resume){persist{it.copy(resume=!it.resume)}}}
                         "remote"->{Caption(tr("use_the_arrow_keys_ok_and_back_to_watch_tv"));Caption(tr("channels_select_ok_watch_groups_and_menu_programmes_earlier_later_ok_d"));Setting(tr("got_it"),"panel-back",""){back()}}
                         "more"->MoreScreen()
+                        "files" -> DocumentsScreen()
+                        "privacy" -> PrivacyScreen()
                         "backup"->BackupScreen();"restorePassword"->RestorePassword();"restoreConfirm"->RestoreConfirm()
                     }
                 }
@@ -2243,6 +2370,16 @@ class MainActivity : ComponentActivity() {
         } ?: Spacer(Modifier.weight(1f))
     }
 
+    @Composable private fun PrivacyScreen() {
+        var step by remember { mutableIntStateOf(0) }
+        val sections = listOf("privacy_device", "privacy_network", "privacy_retention", "privacy_contact")
+        Caption(tr(sections[step]))
+        Action(if (step == sections.lastIndex) tr("got_it") else tr("privacy_next"), key="privacy-next") {
+            if (step == sections.lastIndex) back() else step++
+        }
+        if (step > 0) Action(tr("privacy_previous"), key="privacy-previous") { step-- }
+    }
+
     @Composable private fun SettingsScreen(){
         Setting(tr("playlists"),"playlists"){openPanel("playlists")}
         Setting(tr("programme_guides"),"epg"){openPanel("epg")}
@@ -2252,6 +2389,7 @@ class MainActivity : ComponentActivity() {
         Setting(tr("on_startup"),"startup"){openPanel("startup")}
         Setting(tr("backup"),"backup"){openPanel("backup")}
         Setting(tr("update_app"),"updates"){openPanel("updates")}
+        Setting(tr("privacy_title"),"privacy"){openPanel("privacy")}
         Caption("TV Wave ${BuildConfig.VERSION_NAME}")
     }
     @Composable private fun PlaylistsScreen(){
@@ -2338,12 +2476,15 @@ class MainActivity : ComponentActivity() {
     }
     @Composable private fun BackupScreen(){
         Caption(tr("settings_playlists_epg_urls_and_manual_matches_programme_schedules_are"))
-        if(!loadFailed)Setting(tr("create_backup"),"export",subtitle=tr("no_password_channels", data.channels.size)){if(!loadFailed)startExport()}
+        if (!loadFailed) {
+            Caption(tr("backup_warning"))
+            Setting(tr("create_backup"), "export", subtitle=tr("no_password_channels", data.channels.size)) { exportBackup() }
+        }
         Setting(tr("restore_from_file"),"restore"){chooseDocument("backup")}
     }
     @Composable private fun RestorePassword(){
-        Caption(tr("this_backup_was_created_by_an_older_version_with_a_password_new_backup"))
-        Field(tr("legacy_backup_password"),password,true){password=it.take(128)}
+        Caption(tr("enter_backup_password"))
+        Field(tr("legacy_backup_password"),password,true,modifier=Modifier.testTag("restore-password")){password=it.take(128)}
         Action(tr("open_backup"),key="legacy-open",enabled=!busy){decryptBackup()}
     }
     @Composable private fun RestoreConfirm(actions:Boolean=true){restoreState?.let{s->
@@ -2513,16 +2654,30 @@ class MainActivity : ComponentActivity() {
         }
         val a=archiveSession
         val local=timeshiftTick.let{localPlayback}
-        val current=timelineProgramme()
         var liveNow by remember{mutableLongStateOf(System.currentTimeMillis())}
         LaunchedEffect(controls,a){while(controls&&a==null){liveNow=System.currentTimeMillis();delay(1000)}}
         // Read on each HUD tick, including while paused as the recording grows.
         val recorded=liveNow.let { if(local)recordedRange() else null }
         val localSource=::player.isInitialized && player.currentMediaItem?.localConfiguration?.uri?.scheme=="tvwave-timeshift"
-        val duration=if(localSource)recorded?.duration?:0L else current?.let{(it.end-it.start).coerceAtLeast(1)}?:0L
-        val available=if(localSource)duration else current?.let{(liveNow-it.start).coerceIn(0,duration)}?:0L
-        val position=if(localSource)recorded?.let{it.cursor-it.start}?:0L else if(a!=null)archivePosition.coerceAtMost(duration)else available
-        val shownPosition=if(localSource)recorded?.let{it.offset(seekDraft?:it.cursor)}?:0L else seekDraft?:position
+        val instant = if (local) recorded?.let { it.target(seekDraft ?: it.cursor) } ?: localTime() else liveNow
+        val channel = playing?.id
+        val cached = programme(channel, instant)
+        // A long pause or rewind can put the viewer outside the guide's in-memory window.
+        val minute = instant / 60_000L * 60_000L
+        val needsLookup = active && controls && a == null && channel != null && cached == null && data.sources.isNotEmpty()
+        val extra by key(channel, minute, epgRevision, data.epgOffsets, needsLookup) {
+            produceState(emptyList<Programme>()) {
+                if (needsLookup) value = withContext(Dispatchers.IO) {
+                    repository.schedule(channel, minute, minute + 60_000L, 300, data.epgOffsets[channel] ?: 0)
+                }
+            }
+        }
+        val current = a?.programme ?: cached ?: extra.lastOrNull { instant >= it.start && instant < it.end }
+        val axis = playbackTimeline(current, recorded?.start, recorded?.end, instant)
+        val duration = axis.duration
+        val available = current?.let { (liveNow-it.start).coerceIn(0, duration) } ?: 0L
+        val position = if (a != null) archivePosition.coerceIn(0, duration) else axis.position
+        val shownPosition = if (localSource) axis.position else (seekDraft ?: position).coerceIn(0, duration)
         val canSeek=active && (if(localSource)recorded!=null else archiveSourceAvailable()&&current!=null)
         val forward=if(localSource)recorded?.canForward==true else a!=null&&position<a.available(System.currentTimeMillis())-1000
         LaunchedEffect(canSeek,position>0,forward,playback){
@@ -2552,7 +2707,7 @@ class MainActivity : ComponentActivity() {
                         a==null&&!timeshiftDelayed&&player.isPlaying,if(local&&timeshiftDelayed)tr("timeshift_delayed")else if(a!=null)tr("recording")else if(playback=="paused")tr("pause")else tr("not_live"),hudMinimum,if(recoveryJob?.isActive==true)tr("cancel")else if(playback in listOf("error","stopped"))tr("retry")else if(player.isPlaying)tr("pause")else tr("watch"),!player.isPlaying,
                         shownPosition,duration,if(a!=null)a.available(System.currentTimeMillis())else available,seekDraft!=null,
                         canSeek&&(if(localSource)recorded?.canRewind==true else position>0),forward,canSeek,
-                        data.subtitles,playing?.id in data.favourites,hudFocus,hudRequests,{hudFocus=it},::hudAction,archiveDays=channelArchiveDays(playing),health=health,diagnosticsEnabled=diagnosticsOpen,localRecording=localSource,recordingTrack=recorded?.track(current,seekDraft))
+                        data.subtitles,playing?.id in data.favourites,hudFocus,hudRequests,{hudFocus=it},::hudAction,archiveDays=channelArchiveDays(playing),health=health,diagnosticsEnabled=diagnosticsOpen,localRecording=localSource,recordingTrack=axis.recording, programmeKnown=current!=null)
                 }
             }
             if(active&&controls&&diagnosticsOpen)PlaybackHealthPanel(health,Modifier.align(Alignment.TopEnd).padding(top=80.dp,end=T.safe).width(360.dp))

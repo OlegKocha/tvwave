@@ -115,6 +115,12 @@ class TvNavigationTest {
     @Test fun seedForMaestro(){
         val args=InstrumentationRegistry.getArguments()
         TvFixture.seed(args.getString("sources","1").toInt(),args.getString("large","false").toBoolean(),args.getString("font",if(args.getString("large","false")=="true")"120"else"100").toInt(),args.getString("rich","false").toBoolean(),args.getString("media","http://10.0.2.2:8765/video.mp4"),timeshift=args.getString("timeshift","true").toBoolean())
+        if (args.getString("legacyBackup") == "true") {
+            val state = Repository(ctx).use { it.load() }
+            File(ctx.cacheDir, "legacy-qa.tvwb").writeBytes(
+                BackupCrypto.encrypt(StateCodec.encode(state), "fixturePass1234".toCharArray())
+            )
+        }
     }
     @Test fun assignGuideFromUnmatchedRow() {
         TvFixture.seed()
