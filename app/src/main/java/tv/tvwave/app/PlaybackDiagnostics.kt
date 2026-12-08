@@ -14,9 +14,16 @@ import androidx.media3.exoplayer.source.MediaLoadData
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.datasource.HttpDataSource
 
 /** Timing/counters only. Never logs stream URLs, headers or provider credentials. */
-class PlaybackDiagnostics(private val player:ExoPlayer,scope:CoroutineScope):AnalyticsListener {
+internal class PlaybackDiagnostics(private val player:ExoPlayer,scope:CoroutineScope,
+    private val log:PlaybackLog,private val display:PlaybackDisplayMode,private val playbackContext:()->String):AnalyticsListener {
     private var decoderName:String?=null
     private var hardware:Boolean?=null
     private val dropped=java.util.ArrayDeque<Pair<Long,Int>>()
@@ -29,10 +36,120 @@ class PlaybackDiagnostics(private val player:ExoPlayer,scope:CoroutineScope):Ana
         val f=player.videoFormat
         return PlaybackHealth(buffered,target,dropped.sumOf{it.second},f?.frameRate?.takeIf{it>0},refreshRate.takeIf{it>0},f?.sampleMimeType,decoderName,hardware)
     }
-    override fun onMediaItemTransition(e:AnalyticsListener.EventTime,item:androidx.media3.common.MediaItem?,reason:Int){dropped.clear();decoderName=null;hardware=null}
-    override fun onVideoDisabled(e:AnalyticsListener.EventTime,counters:androidx.media3.exoplayer.DecoderCounters){decoderName=null;hardware=null;dropped.clear()}
+    private val stalls = FrameStallTracker()
+    private var lastFrameSample: FrameStallTracker.Sample? = null
+    private var awaitingProgress = false
+    private var countAtReset = 0
+    private var lastCounters: androidx.media3.exoplayer.DecoderCounters? = null
+    private fun stallEvent(line: String) {
+        val source = player.currentMediaItem?.localConfiguration?.uri?.let(::mediaOrigin) ?: "none"
+        log.event("$line source=$source state=${stateName(player.playbackState)} measuredFps=${display.measuredFps} ${playbackContext()}")
+    }
+    private fun resetStall(reason: String) {
+        stalls.reset(reason, lastFrameSample, ::stallEvent)
+        lastFrameSample = null
+        awaitingProgress = true
+        countAtReset = player.videoDecoderCounters?.renderedOutputBufferCount ?: 0
+    }
+    private fun checkFrames() {
+        val counters = player.videoDecoderCounters
+        if (counters !== lastCounters) { resetStall("decoder_changed"); lastCounters = counters }
+        if (!player.playWhenReady || player.playbackSuppressionReason != Player.PLAYBACK_SUPPRESSION_REASON_NONE ||
+            player.playbackState !in Player.STATE_BUFFERING..Player.STATE_READY || player.videoFormat == null || counters == null) {
+            resetStall("playback_interrupted")
+            return
+        }
+        counters.ensureUpdated()
+        if (counters.renderedOutputBufferCount == 0 || (awaitingProgress && counters.renderedOutputBufferCount == countAtReset)) return
+        awaitingProgress = false
+        val sample = FrameStallTracker.Sample(SystemClock.elapsedRealtime(), counters.renderedOutputBufferCount,
+            counters.droppedBufferCount, counters.skippedOutputBufferCount, log.trace?.incompleteFields?.get() ?: 0,
+            player.currentPosition, player.totalBufferedDuration)
+        lastFrameSample = sample
+        stalls.observe(sample, ::stallEvent)
+    }
+    private fun recordSample(){
+        val counters=player.videoDecoderCounters
+        counters?.ensureUpdated()
+        val f=player.videoFormat
+        val source=when(player.currentMediaItem?.localConfiguration?.uri?.scheme){null->"none";"tvwave-timeshift"->"timeshift";else->"provider"}
+        log.event("sample ${playbackContext()} source=$source state=${stateName(player.playbackState)} playing=${player.isPlaying} playWhenReady=${player.playWhenReady} suppression=${suppressionName(player.playbackSuppressionReason)} positionMs=${player.currentPosition} bufferMs=${player.totalBufferedDuration} speed=${player.playbackParameters.speed} video=${f?.sampleMimeType} resolution=${f?.width}x${f?.height} fps=${f?.frameRate} decoder=$decoderName hardware=$hardware rendered=${counters?.renderedOutputBufferCount} dropped=${counters?.droppedBufferCount} skipped=${counters?.skippedOutputBufferCount} incompleteFields=${log.trace?.incompleteFields?.get()} ${display.frameSample()}")
+    }
+    private fun suppressionName(reason: Int) = when (reason) {
+        Player.PLAYBACK_SUPPRESSION_REASON_NONE -> "none"
+        Player.PLAYBACK_SUPPRESSION_REASON_TRANSIENT_AUDIO_FOCUS_LOSS -> "audio_focus"
+        Player.PLAYBACK_SUPPRESSION_REASON_UNSUITABLE_AUDIO_OUTPUT -> "audio_output"
+        Player.PLAYBACK_SUPPRESSION_REASON_SCRUBBING -> "scrubbing"
+        else -> reason.toString()
+    }
+
+    override fun onPlayWhenReadyChanged(e: AnalyticsListener.EventTime, playWhenReady: Boolean, reason: Int) {
+        if (!log.active) return
+        if (!playWhenReady) resetStall("paused")
+        val cause = when (reason) {
+            Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST -> "player_api"
+            Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS -> "audio_focus_loss"
+            Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY -> "audio_route_change"
+            Player.PLAY_WHEN_READY_CHANGE_REASON_REMOTE -> "remote"
+            Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM -> "end_of_item"
+            Player.PLAY_WHEN_READY_CHANGE_REASON_SUPPRESSED_TOO_LONG -> "suppressed_too_long"
+            else -> reason.toString()
+        }
+        log.event("playWhenReady=$playWhenReady reason=$cause")
+    }
+
+    override fun onPlaybackSuppressionReasonChanged(e: AnalyticsListener.EventTime, reason: Int) {
+        if (log.active) log.event("suppression=${suppressionName(reason)}")
+    }
+
+    override fun onRenderedFirstFrame(e: AnalyticsListener.EventTime, output: Any, renderTimeMs: Long) {
+        val trace = log.trace ?: return
+        val callback = SystemClock.elapsedRealtime()
+        val item = if (e.windowIndex in 0 until e.timeline.windowCount)
+            e.timeline.getWindow(e.windowIndex, androidx.media3.common.Timeline.Window()).mediaItem else null
+        val origin = item?.localConfiguration?.uri?.let(::mediaOrigin) ?: "unknown"
+        trace.emit("firstFrame decoder=$decoderName source=$origin renderAtMs=${renderTimeMs-trace.started} " +
+            "callbackAtMs=${callback-trace.started} callbackDelayMs=${callback-renderTimeMs}")
+        trace.firstFrame(item, renderTimeMs, callback, player.videoDecoderCounters)
+    }
+    private fun stateName(state:Int)=when(state){Player.STATE_IDLE->"idle";Player.STATE_BUFFERING->"buffering";Player.STATE_READY->"ready";Player.STATE_ENDED->"ended";else->"unknown"}
+    override fun onPlaybackStateChanged(e:AnalyticsListener.EventTime,state:Int){
+        if(log.active)log.event("state=${stateName(state)} bufferMs=${player.totalBufferedDuration}")
+    }
+    override fun onIsPlayingChanged(e:AnalyticsListener.EventTime,isPlaying:Boolean){
+        if(log.active){log.event("playing=$isPlaying");display.resetFrameTrace()}
+    }
+    override fun onPositionDiscontinuity(e:AnalyticsListener.EventTime,old:Player.PositionInfo,new:Player.PositionInfo,reason:Int){
+        if (reason == Player.DISCONTINUITY_REASON_SEEK || reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT)
+            log.trace?.seekAcknowledged(new.mediaItem, new.positionMs)
+        if(log.active){resetStall("discontinuity");log.event("discontinuity reason=$reason");display.resetFrameTrace()}
+    }
+    override fun onPlayerError(e:AnalyticsListener.EventTime,error:PlaybackException){
+        if(log.active){log.trace?.cancel("player_error");log.event("playerError=${error.errorCodeName}")}
+    }
+    override fun onAudioUnderrun(e:AnalyticsListener.EventTime,bufferSize:Int,bufferSizeMs:Long,elapsedSinceLastFeedMs:Long){
+        if(log.active)log.event("audioUnderrun bufferMs=$bufferSizeMs sinceFeedMs=$elapsedSinceLastFeedMs")
+    }
+    private fun event(line:String){Log.i("TVWavePlayback",line);log.event(line)}
+    override fun onMediaItemTransition(e:AnalyticsListener.EventTime,item:androidx.media3.common.MediaItem?,reason:Int){dropped.clear();if(log.active){log.event("mediaItemChanged reason=$reason");display.resetFrameTrace()}}
+    override fun onVideoDisabled(e:AnalyticsListener.EventTime,counters:androidx.media3.exoplayer.DecoderCounters){dropped.clear()}
     init {
         player.addAnalyticsListener(this)
+        scope.launch {
+            log.status.map { it.phase==PlaybackLog.Phase.RECORDING }.distinctUntilChanged().collectLatest { enabled ->
+                display.traceFrames(enabled)
+                resetStall("log_session")
+                if (enabled) {
+                    var nextSample = 0L
+                    while (true) {
+                        val now = SystemClock.elapsedRealtime()
+                        if (now >= nextSample) { recordSample(); nextSample = now + 1000 }
+                        checkFrames()
+                        delay(200)
+                    }
+                }
+            }
+        }
         scope.launch { while(true){
             delay(10000)
             if(player.playWhenReady){
@@ -42,16 +159,41 @@ class PlaybackDiagnostics(private val player:ExoPlayer,scope:CoroutineScope):Ana
             }
         }}
     }
-    override fun onVideoDecoderInitialized(e:AnalyticsListener.EventTime,name:String,t:Long,duration:Long){
-        decoderName=name
-        hardware=if(Build.VERSION.SDK_INT>=29)runCatching{MediaCodecList(MediaCodecList.ALL_CODECS).codecInfos.firstOrNull{it.name==name}?.isHardwareAccelerated}.getOrNull()else null
-        Log.i("TVWavePlayback","decoder=$name initMs=$duration")}
-    override fun onVideoInputFormatChanged(e:AnalyticsListener.EventTime,f:Format,reuse:DecoderReuseEvaluation?){Log.i("TVWavePlayback","video mime=${f.sampleMimeType} codecs=${f.codecs} size=${f.width}x${f.height} fps=${f.frameRate} reuse=${reuse?.result} discardReasons=${reuse?.discardReasons}")}
-    override fun onDroppedVideoFrames(e:AnalyticsListener.EventTime,count:Int,elapsed:Long){val now=SystemClock.elapsedRealtime();pruneDrops(now);dropped.addLast(now to count);Log.i("TVWavePlayback","dropped=$count elapsedMs=$elapsed")}
-    override fun onLoadCompleted(e:AnalyticsListener.EventTime,info:LoadEventInfo,data:MediaLoadData){
-        if(data.dataType==androidx.media3.common.C.DATA_TYPE_MEDIA)Log.i("TVWavePlayback","segment bytes=${info.bytesLoaded} loadMs=${info.loadDurationMs} mediaMs=${data.mediaEndTimeMs-data.mediaStartTimeMs}")
+    // A media item may change while the renderer keeps the very same codec.
+    private fun rememberDecoder(name: String) {
+        if (decoderName == name) return
+        decoderName = name
+        hardware = if (Build.VERSION.SDK_INT >= 29) runCatching {
+            MediaCodecList(MediaCodecList.ALL_CODECS).codecInfos.firstOrNull { it.name == name }?.isHardwareAccelerated
+        }.getOrNull() else null
     }
-    override fun onLoadError(e:AnalyticsListener.EventTime,info:LoadEventInfo,data:MediaLoadData,error:java.io.IOException,canceled:Boolean){Log.i("TVWavePlayback","loadError type=${error.javaClass.simpleName} canceled=$canceled")}
+
+    override fun onVideoDecoderInitialized(e: AnalyticsListener.EventTime, name: String, t: Long, duration: Long) {
+        rememberDecoder(name)
+        event("decoder=$name initMs=$duration")
+    }
+
+    override fun onVideoDecoderReleased(e: AnalyticsListener.EventTime, name: String) {
+        if (log.active) log.event("decoderReleased=$name")
+        if (decoderName == name) {
+            decoderName = null
+            hardware = null
+        }
+    }
+
+    override fun onVideoInputFormatChanged(e: AnalyticsListener.EventTime, f: Format, reuse: DecoderReuseEvaluation?) {
+        if (reuse != null && reuse.result != DecoderReuseEvaluation.REUSE_RESULT_NO) rememberDecoder(reuse.decoderName)
+        event("video mime=${f.sampleMimeType} codecs=${f.codecs} size=${f.width}x${f.height} fps=${f.frameRate} reuse=${reuse?.result} evaluatedDecoder=${reuse?.decoderName} discardReasons=${reuse?.discardReasons}")
+    }
+    override fun onDroppedVideoFrames(e:AnalyticsListener.EventTime,count:Int,elapsed:Long){val now=SystemClock.elapsedRealtime();pruneDrops(now);dropped.addLast(now to count);event("dropped=$count elapsedMs=$elapsed")}
+    override fun onLoadCompleted(e:AnalyticsListener.EventTime,info:LoadEventInfo,data:MediaLoadData){
+        if (data.dataType == androidx.media3.common.C.DATA_TYPE_MEDIA) {
+            val line = "segment bytes=${info.bytesLoaded} loadMs=${info.loadDurationMs} mediaMs=${data.mediaEndTimeMs-data.mediaStartTimeMs}"
+            Log.i("TVWavePlayback", line)
+            log.trace?.let { it.emit("$line source=${mediaOrigin(info.dataSpec.uri)} resource=${it.resource(info.dataSpec.uri)}") }
+        }
+    }
+    override fun onLoadError(e:AnalyticsListener.EventTime,info:LoadEventInfo,data:MediaLoadData,error:java.io.IOException,canceled:Boolean){event("loadError type=${error.javaClass.simpleName} http=${(error as? HttpDataSource.InvalidResponseCodeException)?.responseCode} canceled=$canceled")}
 }
 
 /** Percentage is relative to the time target, not programme completion or RAM usage. */

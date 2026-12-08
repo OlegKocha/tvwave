@@ -18,6 +18,8 @@ import androidx.core.content.ContextCompat
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -28,7 +30,7 @@ import java.security.MessageDigest
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
-data class EpgUpdateState(val running:Boolean=false,val sourceId:String="",val status:String="",val failures:Map<String,String> = emptyMap(),val revision:Long=0,val playlistRevision:Long=0,val playlistFailures:Map<String,String> = emptyMap())
+data class EpgUpdateState(val running:Boolean=false,val sourceId:String="",val status:String="",val failures:Map<String,String> = emptyMap(),val revision:Long=0,val playlistRevision:Long=0,val playlistFailures:Map<String,String> = emptyMap(),val cleanup:CleanupProgress? = null)
 
 /** Finite user-visible import; independent of Activity lifetime. No playback service. */
 class EpgUpdateService:JobService(){
@@ -36,6 +38,7 @@ class EpgUpdateService:JobService(){
         val stateLock=Mutex()
         private val mutable=MutableStateFlow(EpgUpdateState())
         val state=mutable.asStateFlow()
+        val cleanupProgress = state.map { it.cleanup }.distinctUntilChanged()
         fun clearPlaylistFailure(id:String){mutable.value=mutable.value.copy(playlistFailures=mutable.value.playlistFailures-id)}
         private var instance:EpgUpdateService?=null
         private var cancelling=false
@@ -110,11 +113,12 @@ class EpgUpdateService:JobService(){
         super.onCreate();instance=this
         if(Build.VERSION.SDK_INT>=26)getSystemService(NotificationManager::class.java).createNotificationChannel(NotificationChannel(CHANNEL,tr("programme_guide_update"),NotificationManager.IMPORTANCE_LOW))
     }
-    private fun notification(text:String):Notification {
+    private fun notification(text:String,cleanup:CleanupProgress?=null):Notification {
         val open=PendingIntent.getActivity(this,0,Intent(this,MainActivity::class.java),PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val cancel=PendingIntent.getService(this,1,Intent(this,EpgUpdateService::class.java).setAction("cancel"),PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         return NotificationCompat.Builder(this,CHANNEL).setSmallIcon(android.R.drawable.stat_sys_download)
             .setContentTitle(tr("programme_guide_update")).setContentText(text.replace('\n',' ')).setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .apply { if (cleanup != null) setProgress(100, cleanup.percent ?: 0, cleanup.percent == null) }
             .setContentIntent(open).setOngoing(true).setOnlyAlertOnce(true).setSilent(true)
             .addAction(0,tr("cancel"),cancel).build()
     }
@@ -154,7 +158,7 @@ class EpgUpdateService:JobService(){
                 } else {
                     wake?.let { if (it.isHeld) it.release() }
                     wake = null
-                    mutable.update { it.copy(running=false, sourceId="") }
+                    mutable.update { it.copy(running=false, sourceId="", cleanup=null) }
                     automaticJob?.let { jobFinished(it, !cancelling && pending(this@EpgUpdateService).isNotEmpty()) }
                     automaticJob = null
                     if (foreground) {
@@ -167,9 +171,9 @@ class EpgUpdateService:JobService(){
         }
     }
     private var notified=0L
-    private fun progress(source:EpgSource,text:String){
-        mutable.update { it.copy(running=true,sourceId=source.id,status=text) }
-        if(foreground && SystemClock.elapsedRealtime()-notified>1000){notified=SystemClock.elapsedRealtime();getSystemService(NotificationManager::class.java).notify(NOTIFICATION,notification(text))}
+    private fun progress(source:EpgSource,text:String,cleanup:CleanupProgress?=null){
+        mutable.update { it.copy(running=true,sourceId=source.id,status=text,cleanup=cleanup) }
+        if(foreground && SystemClock.elapsedRealtime()-notified>1000){notified=SystemClock.elapsedRealtime();getSystemService(NotificationManager::class.java).notify(NOTIFICATION,notification(text,cleanup))}
     }
     private class SelectionChanged:Exception()
     private suspend fun refreshPlaylists(){
@@ -200,19 +204,24 @@ class EpgUpdateService:JobService(){
     }
     /** Once per update cycle. Existing usable schedules survive a failed download. */
     private suspend fun maintainBeforeUpdate(){
-        progress(EpgSource("","",""),tr("cleaning_old_programme_data"))
+        val maintenance = EpgSource("","","")
         try {
             withContext(worker){
                 CacheMaintenance.cleanAbandonedFiles(cacheDir,System.currentTimeMillis())
                 stateLock.withLock {
                     Repository(this@EpgUpdateService).use { repo->
-                        if(repo.maintain(repo.load()))
-                            mutable.value=mutable.value.copy(revision=mutable.value.revision+1)
+                        val job = currentCoroutineContext().job
+                        val changed = repo.maintain(repo.load(), onProgress = { step ->
+                            job.ensureActive()
+                            if (mutable.value.cleanup != step) progress(maintenance,step.label(),step)
+                        })
+                        if (changed) mutable.update { it.copy(revision=it.revision+1) }
                     }
                 }
             }
         }catch(e:CancellationException){throw e}
         catch(e:Exception){logFailure("maintenance",e)}
+        finally { mutable.update { if (it.cleanup == null) it else it.copy(cleanup=null,status="") } }
     }
     private suspend fun runQueue(){
         mutable.value=mutable.value.copy(running=true)

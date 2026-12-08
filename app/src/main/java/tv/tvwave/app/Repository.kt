@@ -58,9 +58,14 @@ class Repository(context: Context) : SQLiteOpenHelper(context,"tvwave.db",null,1
         val cached=schedule(channel,from,until,10000,offset)
         return if(cached.size<10000)cached else EpgCache.readSchedule(readableDatabase,channel,from,until,-1,offset)
     }
-    @Synchronized fun maintain(state:AppState,now:Long=System.currentTimeMillis(),compact:Boolean=false,onFilter:()->Unit={},force:Boolean=false):Boolean {
-        val cleaned=CacheMaintenance.clean(writableDatabase,state,now,force=force)
-        val changed=CacheMaintenance.filterSchedules(writableDatabase,state,force=cleaned,onStart=onFilter)||cleaned
+    @Synchronized fun maintain(state:AppState,now:Long=System.currentTimeMillis(),compact:Boolean=false,onFilter:()->Unit={},force:Boolean=false,
+                               onProgress:(CleanupProgress)->Unit={}):Boolean {
+        val cleaned=CacheMaintenance.clean(writableDatabase,state,now,force=force,onProgress=onProgress)
+        val filtered=CacheMaintenance.filterSchedules(writableDatabase,state,force=cleaned) {
+            onProgress(CleanupProgress(CleanupStage.FILTER))
+            onFilter()
+        }
+        val changed=cleaned||filtered
         if(changed)schedules.clear()
         if(compact)runCatching{CacheMaintenance.compactIfUseful(writableDatabase)}
         return changed
@@ -113,7 +118,10 @@ class Repository(context: Context) : SQLiteOpenHelper(context,"tvwave.db",null,1
                         state.copy(last=last,history=history)
                     }
                 }
-            } catch (_: Exception) { throw UserError(tr("could_not_read_saved_data_restore_a_backup_the_previous_storage_is_unc")) }
+            } catch (e: Exception) {
+                if (e is android.database.sqlite.SQLiteDatabaseLockedException || e is android.database.sqlite.SQLiteTableLockedException) throw e
+                throw UserError(tr("could_not_read_saved_data_restore_a_backup_the_previous_storage_is_unc"))
+            }
         }
     }
     private var mappingSignature:Int?=null

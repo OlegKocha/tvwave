@@ -14,6 +14,7 @@ import okhttp3.OkHttpClient
 import org.junit.Assert.*
 import org.junit.Test
 import java.io.File
+import java.io.IOException
 import java.net.ServerSocket
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -76,6 +77,119 @@ class TimeshiftTest {
             assertEquals(-1,initial.read(buffer,0,1))
         }finally{
             releaseTail.countDown();initial.close();ring.stop();server.close();serving.cancel();scope.cancel();root.deleteRecursively()
+        }
+    }
+
+    @Test fun completedSegmentBecomesPlayableWhileTheNextManifestIsDelayed() {
+        val ctx = InstrumentationRegistry.getInstrumentation().targetContext
+        val root = File(ctx.cacheDir, "timeshift-delayed-manifest")
+        val server = ServerSocket(0)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val requests = java.util.concurrent.atomic.AtomicInteger()
+        val refreshStarted = java.util.concurrent.CountDownLatch(1)
+        val releaseRefresh = java.util.concurrent.CountDownLatch(1)
+        val secondSegment = byteArrayOf(21, 22, 23)
+        val playlist = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:1,\none.ts\n#EXTINF:1,\ntwo.ts\n".toByteArray()
+        val serving = scope.launch {
+            while (isActive) {
+                val socket = try { server.accept() } catch (_: IOException) { break }
+                launch {
+                    socket.use {
+                        val input = it.getInputStream().bufferedReader()
+                        val path = input.readLine()?.split(' ')?.getOrNull(1) ?: return@use
+                        while (!input.readLine().isNullOrEmpty()) {}
+                        val body = when (path) {
+                            "/live.m3u8" -> {
+                                if (requests.incrementAndGet() > 1) {
+                                    refreshStarted.countDown()
+                                    releaseRefresh.await(8, java.util.concurrent.TimeUnit.SECONDS)
+                                }
+                                playlist
+                            }
+                            "/two.ts" -> {
+                                refreshStarted.await(8, java.util.concurrent.TimeUnit.SECONDS)
+                                secondSegment
+                            }
+                            else -> byteArrayOf(11)
+                        }
+                        val output = it.getOutputStream()
+                        output.write("HTTP/1.1 200 OK\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n".toByteArray())
+                        output.write(body)
+                    }
+                }
+            }
+        }
+        val ring = Timeshift(root, OkHttpClient(), scope)
+        try {
+            ring.start("http://127.0.0.1:${server.localPort}/live.m3u8", 256, {}, {})
+            assertTrue(refreshStarted.await(4, java.util.concurrent.TimeUnit.SECONDS))
+            await("The player can see both recorded segments before the playlist refresh completes", 2500) {
+                ring.window.end - ring.window.start == 2000L
+            }
+            val source = ring.factory(DefaultDataSource.Factory(ctx)).createDataSource()
+            try {
+                assertEquals(3L, source.open(DataSpec(ring.uri.buildUpon().path("/1.media").build())))
+                val bytes = ByteArray(3)
+                assertEquals(3, source.read(bytes, 0, bytes.size))
+                assertArrayEquals(secondSegment, bytes)
+            } finally { source.close() }
+        } finally {
+            releaseRefresh.countDown()
+            ring.stop()
+            server.close()
+            serving.cancel()
+            scope.cancel()
+            root.deleteRecursively()
+        }
+    }
+
+    @Test fun smallNetworkReadsDoNotProbeTheDiskForEveryPacket() {
+        val ctx = InstrumentationRegistry.getInstrumentation().targetContext
+        val probes = java.util.concurrent.atomic.AtomicInteger()
+        val root = object : File(ctx.cacheDir, "timeshift-packet-test") {
+            override fun getUsableSpace(): Long {
+                probes.incrementAndGet()
+                return super.getUsableSpace()
+            }
+        }
+        val server = ServerSocket(0)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val segment = ByteArray(256 * 1024 + 19) { (it % 251).toByte() }
+        val playlist = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\nclip.ts\n".toByteArray()
+        val serving = scope.launch {
+            while (isActive) {
+                val socket = try { server.accept() } catch (_: IOException) { break }
+                socket.use {
+                    val headers = it.getInputStream().bufferedReader()
+                    val data = if (headers.readLine()?.contains("clip.ts") == true) segment else playlist
+                    while (!headers.readLine().isNullOrEmpty()) {}
+                    val out = it.getOutputStream()
+                    out.write("HTTP/1.1 200 OK\r\nContent-Length: ${data.size}\r\nConnection: close\r\n\r\n".toByteArray())
+                    var offset = 0
+                    while (offset < data.size) {
+                        val count = minOf(1024, data.size - offset)
+                        out.write(data, offset, count)
+                        out.flush()
+                        offset += count
+                        if (data === segment) SystemClock.sleep(2)
+                    }
+                }
+            }
+        }
+        val ring = Timeshift(root, OkHttpClient(), scope)
+        try {
+            ring.start("http://127.0.0.1:${server.localPort}/live.m3u8", 256, {}, {})
+            await("Full segment available") { ring.window.bytes == segment.size.toLong() }
+            val saved = root.walkTopDown().single { it.name == "0.media" }
+            assertArrayEquals(segment, saved.readBytes())
+            android.util.Log.i("TimeshiftTest", "Disk space probes for ${segment.size} bytes: ${probes.get()}")
+            assertTrue("Free-space queries for a 256 KiB segment: ${probes.get()}", probes.get() in 1..12)
+        } finally {
+            ring.stop()
+            server.close()
+            serving.cancel()
+            scope.cancel()
+            root.deleteRecursively()
         }
     }
 
@@ -169,7 +283,7 @@ class TimeshiftTest {
         }}
         val ring=Timeshift(root,OkHttpClient(),scope);val ready=AtomicBoolean();val failed=AtomicBoolean()
         try{
-            assertFalse(root.resolve("stale").exists())
+            await("Old cache cleaned off the playback thread"){!root.resolve("stale").exists()}
             ring.start("http://127.0.0.1:${server.localPort}/live.m3u8",1,{ready.set(true)},{failed.set(true)})
             await("Initial capture"){ready.get()};val first=ring.window.start;val old=ring.uri
             ring.limitBytes=32768
@@ -179,7 +293,7 @@ class TimeshiftTest {
             val source=ring.factory(DefaultDataSource.Factory(ctx)).createDataSource()
             source.open(DataSpec(ring.uri));val bytes=ByteArray(16384);val n=source.read(bytes,0,bytes.size);source.close()
             assertTrue(String(bytes,0,n).contains("#EXT-X-MEDIA-SEQUENCE:"))
-            ring.stop();assertFalse(ring.active);assertEquals(0,root.walkTopDown().count{it.isFile})
+            ring.stop();assertFalse(ring.active);await("Retired files removed"){root.walkTopDown().none{it.isFile}}
             try{source.open(DataSpec(old));fail("Stale URI must fail")}catch(_:java.io.IOException){}finally{source.close()}
         }finally{ring.stop();scope.cancel();server.close();serving.cancel();root.deleteRecursively()}
     }
@@ -224,6 +338,93 @@ class TimeshiftTest {
             assertEquals(0,root.walkTopDown().count{it.isFile})
         }finally{ring.stop();scope.cancel();server.close();serving.cancel();root.deleteRecursively()}
     }
+    @Test fun stalledWriterDoesNotDelayOrRefetchPlayerBytes() {
+        val root=File(InstrumentationRegistry.getInstrumentation().targetContext.cacheDir,"tap-${java.util.UUID.randomUUID()}")
+        val scope=CoroutineScope(SupervisorJob()+Dispatchers.Default)
+        val extraRequests=java.util.concurrent.atomic.AtomicInteger()
+        val http=OkHttpClient.Builder().addInterceptor { extraRequests.incrementAndGet(); throw IOException("Unexpected second request") }.build()
+        val ring=Timeshift(root,http,scope)
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val log = PlaybackLog(context)
+        val capture=PlaybackCapture(maxBlocks=1, log=log)
+        val uri=android.net.Uri.parse("https://unit.invalid/live.m3u8")
+        val media="""#EXTM3U
+            |#EXT-X-TARGETDURATION:2
+            |#EXT-X-MEDIA-SEQUENCE:100
+            |#EXTINF:2,
+            |a.ts
+            |#EXTINF:2,
+            |b.ts
+            |#EXTINF:2,
+            |c.ts
+        """.trimMargin()
+        fun readSegment(name:String,size:Int){
+            val bytes=ByteArray(size){(it*7).toByte()}
+            val tap=capture.tap { androidx.media3.datasource.ByteArrayDataSource(bytes) }.createDataSource()
+            val result=java.io.ByteArrayOutputStream()
+            try {
+                tap.open(DataSpec(android.net.Uri.parse("https://unit.invalid/$name.ts")))
+                val chunk=ByteArray(8192)
+                while(true){val n=tap.read(chunk,0,chunk.size);if(n<0)break;result.write(chunk,0,n)}
+            }finally{tap.close()}
+            assertArrayEquals("Every byte reached the player",bytes,result.toByteArray())
+        }
+        try {
+            log.start()
+            await("Diagnostic file opened") { log.status.value.file != null }
+            ring.start(uri.toString(),1,capture,{}, {})
+            capture.parserFactory.createPlaylistParser().parse(uri,media.byteInputStream())
+            // Hold the writer's first-frame gate and exhaust its entire staging budget.
+            readSegment("a",16384);readSegment("b",131072)
+            assertFalse(ring.active)
+            assertFalse(root.walkTopDown().any{it.isFile})
+            capture.firstFrame.complete(Unit)
+            await("First delivered segment committed"){ring.window.bytes==16384L}
+            val first=ring.window.start
+            readSegment("c",8192)
+            await("History starts after the skipped segment"){ring.window.start==first+4000 && ring.window.bytes==8192L}
+            assertEquals(0,extraRequests.get())
+            log.stop()
+            await("Diagnostic file closed") { log.status.value.phase == PlaybackLog.Phase.OFF }
+            val doc = log.status.value.file!!
+            val text = context.contentResolver.openInputStream(doc.uri)!!.bufferedReader().use { it.readText() }
+            assertEquals(1, text.lineSequence().count { "recordingSegment result=skipped reason=queue_full" in it })
+            assertFalse(text.contains("unit.invalid"))
+        } finally {
+            if (log.active) log.stop()
+            ring.stop(); scope.cancel()
+            log.status.value.file?.let { context.contentResolver.delete(it.uri, null, null) }
+        }
+    }
+
+    @Test fun liveFramesKeepAdvancingWhenRecordingDirectoryCannotBeCreated() {
+        TvFixture.seed(rich=true,media="http://10.0.2.2:8778/live.m3u8")
+        val ctx=InstrumentationRegistry.getInstrumentation().targetContext
+        val badRoot=File.createTempFile("cache-unavailable-",".tmp",ctx.cacheDir)
+        val scope=CoroutineScope(SupervisorJob()+Dispatchers.Default)
+        val ring=Timeshift(badRoot,OkHttpClient(),scope)
+        val scenario=ActivityScenario.launch(MainActivity::class.java)
+        fun activityData(a:MainActivity)=MainActivity::class.java.getDeclaredMethod("getData").apply{isAccessible=true}.invoke(a) as AppState
+        try {
+            await("Loaded test playlist") { var ready=false;scenario.onActivity{ready=activityData(it).channels.isNotEmpty()};ready }
+            scenario.onActivity { a ->
+                MainActivity::class.java.getDeclaredField("timeshift").apply{isAccessible=true}.set(a,ring)
+                val channel=activityData(a).channels.first()
+                MainActivity::class.java.declaredMethods.first{it.name=="tune"&&it.parameterCount==2}.apply{isAccessible=true}.invoke(a,channel,true)
+            }
+            await("Video continues from the provider after the disk failure",25000) {
+                var advanced=false
+                scenario.onActivity { a ->
+                    val player=MainActivity::class.java.getDeclaredField("player").apply{isAccessible=true}.get(a) as ExoPlayer
+                    val capture=MainActivity::class.java.getDeclaredField("liveCapture").apply{isAccessible=true}.get(a)
+                    advanced=capture==null && player.isPlaying && player.currentMediaItem?.localConfiguration?.uri?.toString()==activityData(a).channels.first().url && (player.videoDecoderCounters?.renderedOutputBufferCount ?: 0)>=50
+                }
+                advanced
+            }
+            assertFalse(ring.active)
+        }finally{scenario.close();scope.cancel();badRoot.delete()}
+    }
+
     @Test fun playbackPauseSeekContinueAcrossScreensAndClearOnChange(){
         TvFixture.seed(rich=true,media="http://10.0.2.2:8778/live.m3u8")
         val device=UiDevice.getInstance(InstrumentationRegistry.getInstrumentation())
@@ -231,12 +432,13 @@ class TimeshiftTest {
         fun call(name:String,vararg args:Any?){scenario.onActivity{a->MainActivity::class.java.declaredMethods.first{it.name==name&&it.parameterCount==args.size}.apply{isAccessible=true}.invoke(a,*args)}}
         fun <T> field(name:String):T {var out:T?=null;scenario.onActivity{a->@Suppress("UNCHECKED_CAST") out=MainActivity::class.java.getDeclaredField(name).apply{isAccessible=true}.get(a) as T};@Suppress("UNCHECKED_CAST")return out as T}
         fun <T> prop(name:String):T {var out:T?=null;scenario.onActivity{a->@Suppress("UNCHECKED_CAST") out=MainActivity::class.java.declaredMethods.first{it.name=="get"+name.replaceFirstChar{it.uppercase()}}.apply{isAccessible=true}.invoke(a) as T};@Suppress("UNCHECKED_CAST")return out as T}
-        fun position():Long{var out=0L;scenario.onActivity{out=(MainActivity::class.java.getDeclaredField("player").apply{isAccessible=true}.get(it) as ExoPlayer).currentPosition};return out}
+        fun position():Long{var out=0L;scenario.onActivity{out=MainActivity::class.java.getDeclaredMethod("localTime").apply{isAccessible=true}.invoke(it) as Long};return out}
+        fun source():String?{var src:String?=null;scenario.onActivity{src=(MainActivity::class.java.getDeclaredField("player").apply{isAccessible=true}.get(it) as ExoPlayer).currentMediaItem?.localConfiguration?.uri?.toString()};return src}
         fun isPlaying():Boolean{var out=false;scenario.onActivity{out=(MainActivity::class.java.getDeclaredField("player").apply{isAccessible=true}.get(it) as ExoPlayer).isPlaying};return out}
         try{
             await("Loaded channels"){prop<AppState>("data").channels.isNotEmpty()}
             val channel=prop<AppState>("data").channels.first();call("tune",channel,true)
-            await("Local playback",25000){isPlaying()&&field<Timeshift>("timeshift").active}
+            await("Direct play with a seekable recording",25000){source()==channel.url && isPlaying()&&field<Timeshift>("timeshift").active}
             fun hasForward():Boolean {
                 var enabled=false
                 scenario.onActivity { activity ->
@@ -250,6 +452,7 @@ class TimeshiftTest {
             assertFalse(prop<Boolean>("timeshiftDelayed"))
             val ring=field<Timeshift>("timeshift");val firstEnd=ring.window.end
             call("pausePlayback");val paused=position()
+            await("Pause uses the recorded source"){source()==ring.uri.toString()}
             await("Capture continues while paused",12000){ring.window.end>=firstEnd+6000}
             assertTrue(kotlin.math.abs(position()-paused)<500)
             await("Pause opens a recorded interval ahead"){hasForward()}
@@ -275,7 +478,7 @@ class TimeshiftTest {
             await("Delayed HUD"){device.hasObject(By.res("player-position"))}
             assertProgrammeClock()
             device.takeScreenshot(File(shots,"timeshift-rewound.png"))
-            call("returnToLive",channel);await("Return live"){isPlaying()};assertFalse(prop<Boolean>("timeshiftDelayed"))
+            call("returnToLive",channel);await("Return live"){isPlaying() && source()==channel.url};assertFalse(prop<Boolean>("timeshiftDelayed"))
             val before=ring.window.end;call("showReminders")
             await("Capture and playback continue in reminders",10000){ring.window.end>before&&isPlaying()}
             call("tune",channel,true);device.pressDPadCenter();SystemClock.sleep(250)

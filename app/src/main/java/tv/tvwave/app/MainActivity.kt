@@ -232,6 +232,33 @@ class MainActivity : ComponentActivity() {
     private var archiveLoadRevision=0L
     private var archiveInitialPosition:Long?=null
     private var hudFocus by mutableStateOf("player-pause")
+    private val playbackLog get()=(application as TvWaveApplication).playbackLog
+    private val logPermission=registerForActivityResult(ActivityResultContracts.RequestPermission()){granted->
+        if(granted)startPlaybackLog() else error=tr("diagnostic_log_permission")
+    }
+    private var requestedTimeshift by mutableStateOf<Boolean?>(null)
+    private var timeshiftChange=0L
+    private val timeshiftEnabled get()=requestedTimeshift ?: data.timeshiftEnabled
+    private fun setTimeshift(value:Boolean){
+        val request=++timeshiftChange
+        requestedTimeshift=value
+        lifecycleScope.launch {
+            try{change{it.copy(timeshiftEnabled=value)}}
+            catch(e:CancellationException){throw e}
+            catch(e:Exception){error=safeError(e)}
+            finally{if(request==timeshiftChange)requestedTimeshift=null}
+        }
+    }
+    private fun startPlaybackLog(){
+        playbackLog.start()
+        playbackLog.event("settings timeshift=$timeshiftEnabled limitMB=${data.timeshiftMb}")
+    }
+    private fun togglePlaybackLog(){
+        if(playbackLog.active){playbackLog.stop();return}
+        if(Build.VERSION.SDK_INT<=28 && androidx.core.content.ContextCompat.checkSelfPermission(this,android.Manifest.permission.WRITE_EXTERNAL_STORAGE)!=android.content.pm.PackageManager.PERMISSION_GRANTED){
+            logPermission.launch(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        }else startPlaybackLog()
+    }
     private lateinit var playbackDiagnostics:PlaybackDiagnostics
     private var diagnosticsOpen by mutableStateOf(false)
     private val recovery=PlaybackRecovery()
@@ -279,9 +306,20 @@ class MainActivity : ComponentActivity() {
         timeshiftDelayed=true
     }
     private var localPauseTime:Long?=null
-    private val localPlayback get()=::player.isInitialized && timeshift.active && player.currentMediaItem?.localConfiguration?.uri?.scheme=="tvwave-timeshift"
+    private var liveCapture: PlaybackCapture?=null
+    private var firstViewed: Long?=null
+    private var replayTarget: Long?=null
+    private var pauseHandoff: Job?=null
+    private val readingRecording get()=::player.isInitialized && player.currentMediaItem?.localConfiguration?.uri?.scheme=="tvwave-timeshift"
+    private val localPlayback get()=::player.isInitialized && timeshift.active && (readingRecording || liveCapture!=null && player.currentMediaItem?.localConfiguration?.tag===liveCapture)
+    private fun directTime(): Long? {
+        val media=(player.currentManifest as? androidx.media3.exoplayer.hls.HlsManifest)?.mediaPlaylist ?: return null
+        return liveCapture?.origin(media)?.plus(player.currentPosition)
+    }
     private fun localTime():Long {
         localPauseTime?.let{if(!player.isPlaying)return it}
+        replayTarget?.let{return it}
+        if(!readingRecording)return directTime() ?: System.currentTimeMillis()
         val manifest=player.currentManifest as? androidx.media3.exoplayer.hls.HlsManifest
         return ((manifest?.mediaPlaylist?.startTimeUs?.div(1000)?:timeshift.window.start)+player.currentPosition).coerceIn(timeshift.window.start,timeshift.window.end)
     }
@@ -294,12 +332,20 @@ class MainActivity : ComponentActivity() {
 
     }
     private fun recordedRange():RecordedRange? {
-        if(!localPlayback || !player.isCurrentMediaItemSeekable)return null
+        if(!localPlayback)return null
+        val saved=timeshift.window
+        val first=maxOf(saved.start,firstViewed ?: return null)
+        if (!readingRecording) {
+            val time=directTime() ?: return null
+            val end=minOf(saved.end-1, time)
+            if(end<first)return null
+            return RecordedRange(saved.start,first,end,end)
+        }
+        if(!player.isCurrentMediaItemSeekable)return null
         val media=(player.currentManifest as? androidx.media3.exoplayer.hls.HlsManifest)?.mediaPlaylist?:return null
         if(!media.hasProgramDateTime || media.baseUri!=timeshift.uri.toString())return null
-        val saved=timeshift.window
         val origin=media.startTimeUs/1000
-        val start=maxOf(saved.start,origin)
+        val start=maxOf(first,origin)
         val end=minOf(saved.end,origin+media.durationUs/1000)
         if(end<=start)return null
         val cursor=localPauseTime?.takeUnless{player.isPlaying}?: (origin+player.currentPosition)
@@ -310,36 +356,67 @@ class MainActivity : ComponentActivity() {
         return RecordedRange(origin,start,liveEdge,playhead)
     }
     private fun seekLocal(time:Long){
+        val trace = playbackLog.trace
+        val started = if (trace != null) SystemClock.elapsedRealtime() else 0L
         val range=recordedRange()?:return
         val target=range.target(time)
         if(target==range.cursor)return
         leaveLive(range.end)
-        if(target==range.end && player.playWhenReady)timeshiftDelayed=false
+        if(target==range.end && player.playWhenReady){returnToLive();return}
         localPauseTime=if(player.playWhenReady)null else target
-        player.seekTo(target-range.origin);interaction++
+        val entry = trace?.begin("seek", true, started)
+        if(readingRecording){
+            if (trace != null && !player.currentTimeline.isEmpty) {
+                val window = player.currentTimeline.getWindow(player.currentMediaItemIndex, androidx.media3.common.Timeline.Window())
+                trace.opened(entry, window.mediaItem, player.videoDecoderCounters, target-range.origin, window.positionInFirstPeriodUs)
+            }
+            player.seekTo(target-range.origin)
+        } else openRecording(target,player.playWhenReady,entry)
+        interaction++
+    }
+    private fun openRecording(target:Long, resume:Boolean, entry: PlaybackTrace.Entry? = null) {
+        val capture=liveCapture ?: return
+        pauseHandoff?.cancel();pauseHandoff=null
+        capture.replay=true
+        replayTarget=target
+        val item=liveItem(timeshift.uri).buildUpon().setTag(entry).build()
+        playbackLog.trace?.opened(entry,item,player.videoDecoderCounters)
+        player.setMediaItem(item,(target-timeshift.window.start).coerceAtLeast(0))
+        player.prepare();player.playWhenReady=resume;applyTracks()
+    }
+    private fun liveItem(uri: Uri, capture: PlaybackCapture?=null, mime:String?=null) = MediaItem.Builder()
+        .setUri(uri).setTag(capture).setMimeType(mime)
+        .setLiveConfiguration(MediaItem.LiveConfiguration.Builder().setMinPlaybackSpeed(1f).setMaxPlaybackSpeed(1f).build()).build()
+    private var liveMime: String?=null
+    private fun playProvider(channel:Channel,resume:Boolean) {
+        replayTarget=null
+        liveCapture?.replay=false
+        player.setMediaItem(liveItem(Uri.parse(channel.url),liveCapture,liveMime))
+        player.prepare();player.playWhenReady=resume;applyTracks()
     }
     private fun startLive(channel:Channel, shouldPlay:Boolean=true, switchingLiveChannel:Boolean=false){
+        playbackLog.trace?.cancel("channel_change")
         ensureTimeshift()
         timeshiftDelayed=false;localPauseTime=null;seekDraft=null;timeshiftTick++
-        fun play(uri:android.net.Uri, resume:Boolean=shouldPlay){
-            player.setMediaItem(MediaItem.Builder().setUri(uri).setLiveConfiguration(MediaItem.LiveConfiguration.Builder().setMinPlaybackSpeed(1f).setMaxPlaybackSpeed(1f).build()).build())
-            player.prepare();player.playWhenReady=resume;applyTracks()
-        }
-        // Replacing an active media item lets Media3 reuse a compatible codec.
+        pauseHandoff?.cancel();pauseHandoff=null
+        firstViewed=null;liveMime=null;liveCapture=null
         if (::player.isInitialized && !switchingLiveChannel) player.stop()
-        if(!data.timeshiftEnabled||ArchivePreview.source(this,channel)!=null){
-            timeshift.stop()
-            ensurePlayer()
-            play(Uri.parse(channel.url))
-            return
-        }
-        playback="buffering";updateKeepScreen()
-        timeshift.start(channel.url,data.timeshiftMb,{if(playing?.id==channel.id)timeshiftTick++},{
-            if(playing?.id==channel.id){val resume=if(player.currentMediaItem?.localConfiguration?.uri?.scheme=="tvwave-timeshift")player.playWhenReady else shouldPlay;timeshiftTick++;timeshiftDelayed=false;localPauseTime=null;seekDraft=null;message=tr("timeshift_unavailable");play(android.net.Uri.parse(channel.url),resume)}
-        })
-        // Fetch the live playlist while the first decoder pipeline is being created.
         ensurePlayer()
-        play(timeshift.uri)
+        if(timeshiftEnabled && ArchivePreview.source(this,channel)==null){
+            val capture=PlaybackCapture(log=playbackLog)
+            liveCapture=capture
+            timeshift.start(channel.url,data.timeshiftMb,capture,{
+                if(liveCapture===capture)timeshiftTick++
+            },{
+                if(liveCapture===capture){
+                    playbackLog.trace?.cancel("recording_unavailable")
+                    pauseHandoff?.cancel();liveCapture=null;timeshiftTick++;timeshiftDelayed=false;localPauseTime=null;seekDraft=null
+                    message=tr("timeshift_unavailable")
+                    if(readingRecording)playProvider(channel,player.playWhenReady)
+                }
+            })
+        }else timeshift.stop()
+        playProvider(channel,shouldPlay)
     }
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -357,9 +434,7 @@ class MainActivity : ComponentActivity() {
         repository=Repository(this)
         logoLoader=ChannelLogos(applicationContext)
         lifecycleScope.launch {
-            try { data=withContext(Dispatchers.IO){
-                    stateLock.withLock{repository.load()}
-                };if(data.uiLanguage.isNotEmpty())L10n.select(data.uiLanguage);selectedChannel=data.last.ifEmpty{data.channels.firstOrNull()?.id.orEmpty()};loaded=true;stateLock.withLock{syncRefreshedPlaylists()};applyTracks()
+            try { data=readGuide { repository.load() };if(data.uiLanguage.isNotEmpty())L10n.select(data.uiLanguage);selectedChannel=data.last.ifEmpty{data.channels.firstOrNull()?.id.orEmpty()};loaded=true;stateLock.withLock{syncRefreshedPlaylists()};applyTracks()
                 if(lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED))EpgUpdateService.resume(this@MainActivity)
                 if(data.resume&&data.uiLanguage.isNotEmpty()) data.channels.find{it.id==data.last}?.let{tune(it,false)}
             } catch(e:Exception){loadFailed=true;loaded=true;error=safeError(e)}
@@ -381,7 +456,15 @@ class MainActivity : ComponentActivity() {
             }
         }
         lifecycleScope.launch {
-            snapshotFlow{data.timeshiftEnabled}.drop(1).collect{if(archiveSession==null)playing?.let{startLive(it,player.playWhenReady)}}
+            snapshotFlow{timeshiftEnabled}.drop(1).collect{enabled->
+                if(playbackLog.active)playbackLog.event("timeshift=$enabled")
+                if(archiveSession==null)playing?.let{ channel ->
+                    if(!enabled && !readingRecording){
+                        pauseHandoff?.cancel();liveCapture=null;timeshift.stop();localPauseTime=null
+                        timeshiftDelayed=false;seekDraft=null;timeshiftTick++
+                    }else startLive(channel,player.playWhenReady)
+                }
+            }
         }
         setContent { CompositionLocalProvider(LocalContentColor provides T.text) { App() } }
     }
@@ -416,14 +499,35 @@ class MainActivity : ComponentActivity() {
             DefaultLoadControl.DEFAULT_MIN_BUFFER_MS, DefaultLoadControl.DEFAULT_MAX_BUFFER_MS,
             500, DefaultLoadControl.DEFAULT_BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS
         ).build()
-        player=ExoPlayer.Builder(this,renderers).setLoadControl(loadControl).setMediaSourceFactory(PlaybackSources(timeshift.factory(androidx.media3.datasource.DefaultDataSource.Factory(this,OkHttpDataSource.Factory(playbackHttp).setUserAgent("TVWave/${BuildConfig.VERSION_NAME}")))).setLoadErrorHandlingPolicy(object:DefaultLoadErrorHandlingPolicy(0){override fun getRetryDelayMsFor(info:androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy.LoadErrorInfo)=C.TIME_UNSET})).build()
-        playbackDiagnostics=PlaybackDiagnostics(player,lifecycleScope)
+        val upstream=androidx.media3.datasource.DefaultDataSource.Factory(this,OkHttpDataSource.Factory(playbackHttp).setUserAgent("TVWave/${BuildConfig.VERSION_NAME}"))
+        player=ExoPlayer.Builder(this,renderers).setLoadControl(loadControl).setMediaSourceFactory(PlaybackSources(upstream,timeshift.factory(upstream), playbackLog).setLoadErrorHandlingPolicy(object:DefaultLoadErrorHandlingPolicy(0){override fun getRetryDelayMsFor(info:androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy.LoadErrorInfo)=C.TIME_UNSET})).build()
         playbackDisplayMode=PlaybackDisplayMode(this,player)
+        playbackDiagnostics=PlaybackDiagnostics(player,lifecycleScope,playbackLog,playbackDisplayMode){
+            @Suppress("DEPRECATION") val display=windowManager.defaultDisplay.mode
+            val saved = timeshift.window
+            val range = recordedRange()
+            "screenHz=${display.refreshRate} requestedHz=${playbackDisplayMode.requestedHz ?: "none"} screen=${display.physicalWidth}x${display.physicalHeight} timeshift=$timeshiftEnabled savedBytes=${saved.bytes} recordedWindowMs=${saved.end-saved.start} behindLiveMs=${range?.let { it.end-it.cursor }} archive=${archiveSession!=null}"
+        }
         playbackDisplayMode.setForeground(lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED))
         player.setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(),true)
         player.addListener(object: Player.Listener {
+            override fun onRenderedFirstFrame() {
+                val capture = liveCapture ?: return
+                if(player.currentMediaItem?.localConfiguration?.tag===capture){
+                    if(firstViewed==null)firstViewed=directTime()
+                    capture.firstFrame.complete(Unit)
+                }
+            }
             override fun onPlaybackStateChanged(state: Int) {
                 if(state==Player.STATE_READY){
+                    if(readingRecording) replayTarget?.let { instant ->
+                        val m=(player.currentManifest as? androidx.media3.exoplayer.hls.HlsManifest)?.mediaPlaylist
+                        replayTarget=null
+                        if(m!=null && m.hasProgramDateTime){
+                            val pos=(instant-m.startTimeUs/1000).coerceIn(0,(m.durationUs/1000-1).coerceAtLeast(0))
+                            if(kotlin.math.abs(player.currentPosition-pos)>200)player.seekTo(pos)
+                        }
+                    }
                     val a=archiveSession;val target=archiveInitialPosition
                     if(a?.remote==true&&target!=null){
                         archiveInitialPosition=null
@@ -442,6 +546,13 @@ class MainActivity : ComponentActivity() {
         })
     }
     private fun updatePlayback() {
+        liveCapture?.let { capture ->
+            if(player.isPlaying && player.currentMediaItem?.localConfiguration?.tag===capture){
+                val tracks=player.currentTracks
+                if(!capture.rendered && tracks.isTypeSelected(C.TRACK_TYPE_AUDIO) && !tracks.isTypeSelected(C.TRACK_TYPE_VIDEO))capture.firstFrame.complete(Unit)
+                if(firstViewed==null && capture.rendered)firstViewed=directTime()
+            }
+        }
         playback=when { player.playerError!=null -> "error"; player.playbackState==Player.STATE_BUFFERING -> "buffering"; player.isPlaying -> "playing"; player.playbackState==Player.STATE_READY -> "paused"; else -> "stopped" }
         if(playback!="playing")controls=true
         if(playback=="playing"){
@@ -450,9 +561,9 @@ class MainActivity : ComponentActivity() {
         }else{stableJob?.cancel();stableJob=null}
         // Local capture has its own no-progress deadline. Re-preparing every 20s
         // while a segment is still downloading only resets playback and its cursor.
-        if(playback=="buffering"&&player.playWhenReady&&!localPlayback&&bufferingJob==null){
-            bufferingJob=lifecycleScope.launch{delay(20000);bufferingJob=null;if(player.playbackState==Player.STATE_BUFFERING&&player.playWhenReady&&!localPlayback)recoverPlayback(null)}
-        }else if(playback!="buffering"||localPlayback){bufferingJob?.cancel();bufferingJob=null}
+        if(playback=="buffering"&&player.playWhenReady&&!readingRecording&&bufferingJob==null){
+            bufferingJob=lifecycleScope.launch{delay(20000);bufferingJob=null;if(player.playbackState==Player.STATE_BUFFERING&&player.playWhenReady&&!readingRecording)recoverPlayback(null)}
+        }else if(playback!="buffering"||readingRecording){bufferingJob?.cancel();bufferingJob=null}
         if(player.playbackState==Player.STATE_ENDED&&archiveSession!=null){archiveEnded=true;controls=true}
         updateKeepScreen()
     }
@@ -472,10 +583,12 @@ class MainActivity : ComponentActivity() {
     override fun onStop(){
         recentHud=false
         if(::player.isInitialized){
-            if(player.currentMediaItem?.localConfiguration?.uri?.scheme=="tvwave-timeshift"){
+            playbackLog.trace?.cancel("background")
+            if (playbackLog.active) playbackLog.event("lifecycle=background")
+            if(readingRecording || liveCapture!=null){
                 player.stop();localPauseTime=null
             }
-            timeshift.stop()
+            pauseHandoff?.cancel();liveCapture=null;timeshift.stop()
             playbackDisplayMode.setForeground(false)
             pausePlayback()
         }
@@ -495,21 +608,30 @@ class MainActivity : ComponentActivity() {
         }
     }
     override fun onDestroy(){
+        if(!isChangingConfigurations && playbackLog.active)playbackLog.stop()
         stopMedia()
         if(::player.isInitialized){playbackDisplayMode.release();player.release()}
         closePhone();cancelRecovery();logoLoader.close();repository.close()
         restoreBytes?.fill(0);exportBytes?.fill(0);super.onDestroy()
     }
     private fun stopMedia(){
+        playbackLog.trace?.cancel("stopped")
+        pauseHandoff?.cancel();liveCapture=null
         if(::timeshift.isInitialized)timeshift.stop()
         if(::player.isInitialized)player.stop()
     }
 
     private fun cancelRecovery(){recoveryJob?.cancel();recoveryJob=null;stableJob?.cancel();stableJob=null;bufferingJob?.cancel();bufferingJob=null;recoveryStatus=""}
     private fun recoverPlayback(error:PlaybackException?){
-        if(localPlayback && error?.errorCode==PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW){
+        val item=player.currentMediaItem?.localConfiguration
+        if (error?.errorCode==PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED && liveCapture!=null && item?.tag===liveCapture && liveMime==null &&
+            androidx.media3.common.util.Util.inferContentTypeForUriAndMimeType(item!!.uri,item.mimeType)==C.CONTENT_TYPE_OTHER) {
+            liveMime=androidx.media3.common.MimeTypes.APPLICATION_M3U8
+            playing?.let { playProvider(it,player.playWhenReady) };return
+        }
+        if(readingRecording && error?.errorCode==PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW){
             localPauseTime=null;timeshiftDelayed=false;message=tr("timeshift_expired")
-            player.seekToDefaultPosition();player.prepare();player.play();return
+            returnToLive();return
         }
         if(recoveryJob?.isActive==true)return
         bufferingJob?.cancel();bufferingJob=null;stableJob?.cancel();stableJob=null
@@ -539,12 +661,31 @@ class MainActivity : ComponentActivity() {
         if(archiveSession==null&&!localPlayback){playing?.let{startLive(it)};interaction++;return}
         if(archiveSession==null)player.seekToDefaultPosition();player.prepare();player.play();interaction++
     }
-    private fun togglePlayback(){
+    private fun logPlaybackAction(action: String, control: String, deltaMs: Long? = null) {
+        if (!playbackLog.active || !::player.isInitialized) return
+        val source = when {
+            archiveSession != null -> "archive"
+            readingRecording -> "timeshift"
+            else -> "live"
+        }
+        val seek = deltaMs?.let { " requestedDeltaMs=$it" }.orEmpty()
+        playbackLog.event("userAction=$action control=$control source=$source positionMs=${player.currentPosition}$seek")
+    }
+
+    private fun togglePlayback(control: String){
         if(archiveLoadJob?.isActive==true){cancelArchiveLoad();message=""}
         if(archiveSession!=null&&(player.playbackState==Player.STATE_ENDED||archivePosition>=archiveSession!!.duration)){archiveEnded=true;controls=true;return}
         if(recoveryJob?.isActive==true){cancelRecovery();player.stop();playbackError=tr("reconnection_stopped_select_retry_when_you_are_ready");playback="error"}
-        else if(player.isPlaying || (player.playWhenReady && player.playbackState==Player.STATE_BUFFERING)){cancelRecovery();pausePlayback()}
-        else if(playback in listOf("error","stopped"))retryPlayback()else resumePlayback()
+        else if(player.isPlaying || (player.playWhenReady && player.playbackState==Player.STATE_BUFFERING)){
+            logPlaybackAction("pause", control)
+            cancelRecovery();pausePlayback()
+        } else if(playback in listOf("error","stopped")) {
+            logPlaybackAction("retry", control)
+            retryPlayback()
+        } else {
+            logPlaybackAction("resume", control)
+            resumePlayback()
+        }
     }
     private fun closePhone() {
         phoneRequest = null
@@ -722,22 +863,61 @@ class MainActivity : ComponentActivity() {
         val windowStart=first?.let{IlookArchive.segmentTime(it)}?:a.firstSegmentStartMs
         return a.position(windowStart,player.currentPosition,System.currentTimeMillis())
     }
-    private fun pausePlayback(){if(localPlayback){val time=localTime();leaveLive(time);localPauseTime=time};if(archiveSession!=null)archivePosition=currentArchivePosition();player.pause()}
+    private fun pausePlayback(){
+        val trace = playbackLog.trace
+        val started = if (trace != null) SystemClock.elapsedRealtime() else 0L
+        if(archiveSession!=null)archivePosition=currentArchivePosition()
+        val time=if(readingRecording && localPlayback)localTime() else if(liveCapture?.rendered==true)directTime() else null
+        player.pause()
+        if(time==null)return
+        leaveLive(time);localPauseTime=time
+        if(!readingRecording){
+            val capture=liveCapture ?: return
+            val onDisk = time in timeshift.window.start until timeshift.window.end
+            val entry = trace?.begin("pause", onDisk, started)
+            if(onDisk)openRecording(time,false,entry)
+            else {
+                // The paused frame may belong to a segment still being delivered. Keep the
+                // native pause until that exact position is available from the recorder.
+                pauseHandoff?.cancel()
+                pauseHandoff=lifecycleScope.launch {
+                    val saved=timeshift.awaitRecorded(time)
+                    if(liveCapture===capture && !player.playWhenReady && !readingRecording){
+                        val target=maxOf(time,saved.start)
+                        localPauseTime=target
+                        if(target!=time)message=tr("timeshift_expired")
+                        openRecording(target,false,entry)
+                    }
+                }
+            }
+        } else trace?.apply { begin("pause",true,started); cancel("held_existing_frame") }
+    }
     private fun resumePlayback(resetRecovery:Boolean=true){
+        if (pauseHandoff?.isActive == true) playbackLog.trace?.cancel("resumed_while_waiting")
+        pauseHandoff?.cancel();pauseHandoff=null
         val a=archiveSession
-        if(a==null&&!localPlayback&&player.currentMediaItem?.localConfiguration?.uri?.scheme=="tvwave-timeshift"){
+        if (a==null && timeshiftEnabled && liveCapture==null && player.currentMediaItem?.localConfiguration?.tag is PlaybackCapture) {
+            playing?.let { startLive(it) };return
+        }
+        if(a==null&&!localPlayback&&readingRecording){
             playing?.let{startLive(it)};return
         }
         if(a?.remote==true)startArchive(a.channel,a.programme,archivePosition,hudFocus,true,resetRecovery)
         else {
-            if(localPlayback){localPauseTime?.let{if(it<timeshift.window.start){seekLocal(timeshift.window.start);message=tr("timeshift_expired")}};localPauseTime=null}
+            if(localPlayback){
+                localPauseTime?.let { pause ->
+                    if(!readingRecording && pause < timeshift.window.end)openRecording(pause.coerceAtLeast(timeshift.window.start),true)
+                    else if(pause<timeshift.window.start){openRecording(timeshift.window.start,true);message=tr("timeshift_expired")}
+                };localPauseTime=null
+            }
             player.play()
         }
     }
     private fun applyArchive(session:ArchiveSession,position:Long,focus:String,playWhenReady:Boolean,resetRecovery:Boolean){
+        playbackLog.trace?.cancel("archive")
         ensurePlayer()
         cancelRecovery();if(resetRecovery)recovery.reset();playbackError="";message="";archiveEnded=false;seekDraft=null;pendingProgramme=null
-        timeshift.stop();timeshiftDelayed=false;localPauseTime=null;player.stop();archiveSession=session;archivePosition=session.clamp(position,System.currentTimeMillis())
+        pauseHandoff?.cancel();liveCapture=null; replayTarget=null;timeshift.stop();timeshiftDelayed=false;localPauseTime=null;player.stop();archiveSession=session;archivePosition=session.clamp(position,System.currentTimeMillis())
         archiveInitialPosition=if(session.remote)archivePosition else null
         playing=session.channel;selectedChannel=session.channel.id;videoHeight=0;hudFocus=focus
         player.repeatMode=Player.REPEAT_MODE_OFF
@@ -776,8 +956,14 @@ class MainActivity : ComponentActivity() {
         }
     }
     private fun returnToLive(channel:Channel?=playing) {
+        playbackLog.trace?.cancel("return_live")
+        pauseHandoff?.cancel();pauseHandoff=null
         if(channel==null)return
-        if(localPlayback&&channel.id==playing?.id){seekDraft=null;localPauseTime=null;timeshiftDelayed=false;player.seekToDefaultPosition();player.play();controls=true;interaction++;return}
+        if(localPlayback&&channel.id==playing?.id){
+            seekDraft=null;localPauseTime=null;timeshiftDelayed=false
+            if(readingRecording)playProvider(channel,true) else {player.seekToDefaultPosition();player.play()}
+            controls=true;interaction++;return
+        }
         cancelArchiveLoad();archiveInitialPosition=null;pendingProgramme=null;archiveEnded=false;seekDraft=null;archiveSession=null
         player.stop();tune(channel,false);screen="player";controls=true;hudFocus="player-pause";interaction++
     }
@@ -797,7 +983,8 @@ class MainActivity : ComponentActivity() {
         }
         interaction++
     }
-    private fun seekBy(delta:Long) {
+    private fun seekBy(delta:Long, control: String) {
+        logPlaybackAction("seek", control, delta)
         if(localPlayback){recordedRange()?.let{seekLocal(it.cursor+delta)};return}
         val p=archiveSession?.programme?:programme(playing?.id)?:return
         val position=if(archiveSession!=null)currentArchivePosition() else System.currentTimeMillis()-p.start
@@ -817,13 +1004,28 @@ class MainActivity : ComponentActivity() {
     private fun hudAction(key:String) {
         interaction++
         when(key){
-            "player-pause"->togglePlayback()
-            "player-rewind"->seekBy(-5000)
-            "player-forward"->seekBy(5000)
-            "player-live"->if(timeshiftDelayed||archiveSession!=null||!player.isPlaying)returnToLive()
+            "player-pause"->togglePlayback("hud")
+            "player-rewind"->seekBy(-5000, "hud")
+            "player-forward"->seekBy(5000, "hud")
+            "player-live"->if(timeshiftDelayed||archiveSession!=null||!player.isPlaying){
+                logPlaybackAction("return_live","hud")
+                returnToLive()
+            }
             "player-buffer"->{diagnosticsOpen=!diagnosticsOpen;controls=true}
             "player-timeline"->{
-                if(seekDraft!=null){val target=seekDraft!!;seekDraft=null;if(localPlayback)seekLocal(target)else seekArchive(target)}
+                if(seekDraft!=null){
+                    val target=seekDraft!!
+                    if (playbackLog.active) {
+                        val position = when {
+                            localPlayback -> recordedRange()?.cursor
+                            archiveSession != null -> currentArchivePosition()
+                            else -> programme(playing?.id)?.let { System.currentTimeMillis() - it.start }
+                        }
+                        logPlaybackAction("seek", "timeline", position?.let { target-it })
+                    }
+                    seekDraft=null
+                    if(localPlayback)seekLocal(target)else seekArchive(target)
+                }
                 else if(localPlayback){seekDraft=recordedRange()?.cursor}
                 else{val p=archiveSession?.programme?:programme(playing?.id)?:return;seekDraft=if(archiveSession!=null)currentArchivePosition() else (System.currentTimeMillis()-p.start).coerceAtLeast(0)}
             }
@@ -945,8 +1147,8 @@ class MainActivity : ComponentActivity() {
             hudFocus = "player-pause"
             interaction++
             when (event.keyCode) {
-                AndroidKey.KEYCODE_DPAD_LEFT -> if ("player-rewind" in hudKeys()) seekBy(-5000)
-                AndroidKey.KEYCODE_DPAD_RIGHT -> if ("player-forward" in hudKeys()) seekBy(5000)
+                AndroidKey.KEYCODE_DPAD_LEFT -> if ("player-rewind" in hudKeys()) seekBy(-5000, "dpad")
+                AndroidKey.KEYCODE_DPAD_RIGHT -> if ("player-forward" in hudKeys()) seekBy(5000, "dpad")
             }
             return true
         }
@@ -996,9 +1198,9 @@ class MainActivity : ComponentActivity() {
         if(event.action==AndroidKey.ACTION_DOWN && ::player.isInitialized) {
             when(event.keyCode){
                 AndroidKey.KEYCODE_MEDIA_STOP -> {cancelArchiveLoad();cancelRecovery();timeshift.stop();player.stop();playback="stopped";screen="guide";controls=true;return true}
-                AndroidKey.KEYCODE_MEDIA_PLAY_PAUSE -> {togglePlayback();controls=true;interaction++;return true}
-                AndroidKey.KEYCODE_MEDIA_PLAY -> {if(player.playerError!=null)retryPlayback()else resumePlayback();controls=true;interaction++;return true}
-                AndroidKey.KEYCODE_MEDIA_PAUSE -> {cancelArchiveLoad();cancelRecovery();pausePlayback();controls=true;return true}
+                AndroidKey.KEYCODE_MEDIA_PLAY_PAUSE -> {togglePlayback("media_key");controls=true;interaction++;return true}
+                AndroidKey.KEYCODE_MEDIA_PLAY -> {logPlaybackAction("resume","media_key");if(player.playerError!=null)retryPlayback()else resumePlayback();controls=true;interaction++;return true}
+                AndroidKey.KEYCODE_MEDIA_PAUSE -> {logPlaybackAction("pause","media_key");cancelArchiveLoad();cancelRecovery();pausePlayback();controls=true;return true}
             }
             if(screen=="player" && event.keyCode in listOf(AndroidKey.KEYCODE_DPAD_UP,AndroidKey.KEYCODE_DPAD_DOWN,AndroidKey.KEYCODE_DPAD_LEFT,AndroidKey.KEYCODE_DPAD_RIGHT,AndroidKey.KEYCODE_DPAD_CENTER,AndroidKey.KEYCODE_ENTER)) {
                 interaction++
@@ -1154,7 +1356,7 @@ class MainActivity : ComponentActivity() {
             exportPicker.launch(name)
         } else {
             val uri=contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI,ContentValues().apply {
-                put(MediaStore.MediaColumns.DISPLAY_NAME,name);put(MediaStore.MediaColumns.MIME_TYPE,"application/octet-stream");put(MediaStore.MediaColumns.RELATIVE_PATH,"Download/TVWave");put(MediaStore.MediaColumns.IS_PENDING,1)
+                put(MediaStore.MediaColumns.DISPLAY_NAME,name);put(MediaStore.MediaColumns.MIME_TYPE,"application/octet-stream");put(MediaStore.MediaColumns.RELATIVE_PATH,ScopedDocuments.DIRECTORY);put(MediaStore.MediaColumns.IS_PENDING,1)
             })?:throw UserError(tr("could_not_create_a_file_in_downloads"))
             writeAndVerify(uri)
             try {
@@ -1261,6 +1463,18 @@ class MainActivity : ComponentActivity() {
         change{it.copy(epgUrl="",epgSources=it.sources.filter{e->e.id!=epgSourceId},epgBindings=it.epgBindings.filterValues{b->b.source!=epgSourceId},playlistEpgSources=it.playlistEpgSources.filterValues{source->source!=epgSourceId})}
         epgRevision++;returnTo("epg")
     }}
+    @Composable private fun CleanupIndicator(step: CleanupProgress) {
+        Column(Modifier.fillMaxWidth().testTag("epg-cleanup"), verticalArrangement=Arrangement.spacedBy(T.tiny)) {
+            Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween) {
+                Text(step.label(), Modifier.weight(1f), color=T.text, fontSize=T.micro, maxLines=2)
+                step.percent?.let { Text("$it%", color=T.text, fontSize=T.micro) }
+            }
+            val bar = Modifier.fillMaxWidth().testTag("epg-cleanup-progress")
+            if (step.percent == null) LinearProgressIndicator(modifier=bar,color=T.accent,trackColor=T.border)
+            else LinearProgressIndicator(progress={step.percent / 100f},modifier=bar,color=T.accent,trackColor=T.border)
+        }
+    }
+
     @Composable private fun ColumnScope.EpgSettings(){
         val list=rememberLazyListState()
         val keys=data.sources.map{"epg-source:${it.id}"}+
@@ -1312,7 +1526,9 @@ class MainActivity : ComponentActivity() {
                 if(screen=="epg"&&panelFocus["epg"] in listOf("epg-update","epg-cancel"))runCatching{lastAction.requestFocus()}
             }
         }
-        if(epgStatus.isNotEmpty())Text(epgStatus,color=T.muted,fontSize=T.micro,maxLines=2,overflow=TextOverflow.Ellipsis)
+        val cleanup = EpgUpdateService.cleanupProgress.collectAsState(initial=EpgUpdateService.state.value.cleanup).value
+        if (cleanup != null) CleanupIndicator(cleanup)
+        else if(epgStatus.isNotEmpty())Text(epgStatus,color=T.muted,fontSize=T.micro,maxLines=2,overflow=TextOverflow.Ellipsis)
         LazyColumn(Modifier.weight(1f).padding(T.focusGap),state=list,verticalArrangement=Arrangement.spacedBy(T.tiny)){
             items(data.sources,key={it.id}){source->
                 val status=epgStatuses[source.id]
@@ -1457,7 +1673,7 @@ class MainActivity : ComponentActivity() {
     private suspend fun saveChannelBinding(channelId:String,binding:EpgBinding) {
         change{it.copy(epgBindings=it.epgBindings+(channelId to binding))}
         val offset=data.epgOffsets[channelId] ?: 0
-        val cached=withContext(Dispatchers.IO){
+        val cached=readGuide{
             EpgCache.hasSchedule(repository.readableDatabase,channelId,EpgRetention.cutoff(System.currentTimeMillis()),offset)
         }
         if(!cached)updateEpg(data.sources.filter{it.id==binding.source})
@@ -1469,7 +1685,7 @@ class MainActivity : ComponentActivity() {
         val sources=data.sources
         var input by remember(channel.id){mutableStateOf("")}
         val catalog by produceState<List<GuideMatchCandidate>?>(null,channel.id,sources,epgRevision){
-            value=withContext(Dispatchers.IO){
+            value=readGuide{
                 guideMatchCandidates(channel,sources.associateWith{EpgCache.catalog(repository.readableDatabase,it.id)})
             }
         }
@@ -1504,7 +1720,7 @@ class MainActivity : ComponentActivity() {
                 val binding=EpgBinding(c.source.id,c.entry.id)
                 val offset=data.epgOffsets[channel.id] ?: 0
                 val preview by produceState<Programme?>(null,binding,minute,offset,epgRevision){
-                    value=withContext(Dispatchers.IO){EpgCache.candidateProgramme(repository.readableDatabase,binding,minute*60000,offset)}
+                    value=readGuide{EpgCache.candidateProgramme(repository.readableDatabase,binding,minute*60000,offset)}
                 }
                 val line=preview?.let{timeLabel(it.start)+"  "+it.title} ?: tr("guide_match_no_preview")
                 Setting(c.entry.names.firstOrNull() ?: c.entry.id,"guide-candidate:${c.source.id}:${c.entry.id}",value="",
@@ -1598,7 +1814,7 @@ class MainActivity : ComponentActivity() {
     }
     @Composable private fun App(){
         if(!loaded){
-            Box(Modifier.fillMaxSize().background(T.bg),contentAlignment=Alignment.Center){
+            Box(Modifier.fillMaxSize().background(T.bg).semantics{testTagsAsResourceId=true},contentAlignment=Alignment.Center){
                 CircularProgressIndicator(Modifier.size(40.dp).testTag("app-loading"),color=T.text)
             }
             return
@@ -1654,24 +1870,26 @@ class MainActivity : ComponentActivity() {
         }
         LaunchedEffect(group){recentOrder.enter(group==BuiltinGroups.RECENT,data.history)}
         LaunchedEffect(loaded,data.sources,data.epgBindings,data.playlistEpgSources,epgRevision,nowTime/60000){
-            if(loaded)withContext(Dispatchers.IO){
-                val statuses=data.sources.associate{it.id to EpgCache.status(repository.readableDatabase,it)}
-                withContext(Dispatchers.Main){epgStatuses=statuses}
+            if (loaded) epgStatuses = readGuide {
+                data.sources.associate { it.id to EpgCache.status(repository.readableDatabase, it) }
             }
         }
         LaunchedEffect(loaded,data.sources,data.epgBindings,data.playlistEpgSources,epgRevision){
-            if(loaded)withContext(Dispatchers.IO){
-                val links=EpgCache.links(repository.readableDatabase);val logos=EpgCache.logos(repository.readableDatabase)
-                withContext(Dispatchers.Main){epgLinks=links;epgLogos=logos}
+            if (loaded) {
+                val (links, logos) = readGuide {
+                    EpgCache.links(repository.readableDatabase) to EpgCache.logos(repository.readableDatabase)
+                }
+                epgLinks = links
+                epgLogos = logos
             }
         }
         LaunchedEffect(loaded,data.sources,data.epgAutoUpdate,data.epgIntervalHours){
             while(loaded&&data.sources.isNotEmpty()&&data.epgAutoUpdate){
-                if(!epgUpdating&&lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)){val pending=data.sources.filter{val updated=withContext(Dispatchers.IO){EpgCache.lastUpdated(repository.readableDatabase,it)};updated==0L||System.currentTimeMillis()-updated>data.epgIntervalHours*3600000L};if(pending.isNotEmpty())updateEpg(pending,automatic=true)}
+                if(!epgUpdating&&lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)){val pending=data.sources.filter{val updated=readGuide{EpgCache.lastUpdated(repository.readableDatabase,it)};updated==0L||System.currentTimeMillis()-updated>data.epgIntervalHours*3600000L};if(pending.isNotEmpty())updateEpg(pending,automatic=true)}
                 delay(60000)
             }
         }
-        LaunchedEffect(matchSource,epgRevision){matchCatalog=if(matchSource.isEmpty())emptyList()else withContext(Dispatchers.IO){EpgCache.catalog(repository.readableDatabase,matchSource)}}
+        LaunchedEffect(matchSource,epgRevision){matchCatalog=if(matchSource.isEmpty())emptyList()else readGuide{EpgCache.catalog(repository.readableDatabase,matchSource)}}
         val gridWindow by remember { derivedStateOf { GuideGridWindow.at(guideTime.takeIf { it>0 } ?: nowTime) } }
         var loadedGrid by remember(data.playlists,data.sources,data.epgBindings,data.epgOffsets,data.playlistEpgSources,epgRevision) {
             mutableStateOf<LoadedGuideGrid?>(null)
@@ -1690,7 +1908,7 @@ class MainActivity : ComponentActivity() {
                 val pivot=guideTime.takeIf{it>0}?:now
                 val oldest=EpgRetention.cutoff(now)
                 val offsets=data.epgOffsets
-                val schedules=if(data.sources.isEmpty())emptyMap() else withContext(Dispatchers.IO){
+                val schedules=if(data.sources.isEmpty())emptyMap() else readGuide{
                     ids.associateWith { id ->
                         ensureActive()
                         val offset=offsets[id]?:0
@@ -1857,7 +2075,7 @@ class MainActivity : ComponentActivity() {
         if(page=="source" && key=="source-add" && candidate!=null && interactive){
             LaunchedEffect(requester){requester.requestFocus()}
         }
-        val needsRemoteFocus = page in listOf("backup", "files", "restoreConfirm", "restorePassword", "privacy")
+        val needsRemoteFocus = page in listOf("backup", "files", "restoreConfirm", "restorePassword", "privacy", "playback", "audio", "timeshift")
         val windowReady = !needsRemoteFocus || LocalWindowInfo.current.isWindowFocused
         val inputMode = androidx.compose.ui.platform.LocalInputModeManager.current
         LaunchedEffect(page,key,interactive,windowReady,if(page=="epg")epgUpdating else false){
@@ -2063,7 +2281,7 @@ class MainActivity : ComponentActivity() {
                         LaunchedEffect(r.id,epgRevision,data.epgOffsets){
                             description=null
                             val offset=data.epgOffsets[r.channelId]?:0
-                            val p=withContext(Dispatchers.IO){repository.schedule(r.channelId,r.start,r.start+1,1,offset).firstOrNull()}
+                            val p=readGuide{repository.schedule(r.channelId,r.start,r.start+1,1,offset).firstOrNull()}
                             description=p?.takeIf{it.start==r.start&&it.title==r.title}?.description.orEmpty()
                         }
                         description
@@ -2094,8 +2312,8 @@ class MainActivity : ComponentActivity() {
                 val time=guideSearch.searchTime
                 val channels=if(after==null)withContext(Dispatchers.Default){EpgSearch.findChannels(snapshot,term)} else emptyList()
                 if(after==null)guideSearch.results=GuideSearchResults(channels=channels)
-                val page=withContext(Dispatchers.IO){
-                    val job=currentCoroutineContext()
+                val page=readGuide{
+                    val job=coroutineContext
                     EpgSearch.findWithChannels(repository.readableDatabase,snapshot,term,time,after,channels){job.ensureActive()}
                 }
                 if(after==null){
@@ -2120,7 +2338,7 @@ class MainActivity : ComponentActivity() {
             val item=preview?:return@LaunchedEffect
             val time=item.second?.start?:nowTime
             val offset=data.epgOffsets[item.first.id]?:0
-            detail=withContext(Dispatchers.IO){repository.schedule(item.first.id,time,time+1,1,offset).firstOrNull()}
+            detail=readGuide{repository.schedule(item.first.id,time,time+1,1,offset).firstOrNull()}
         }
         SearchScreen(guideSearch,searching,failure,detail,
             navigation={modifier,searchFocus,tvFocus,input->
@@ -2372,7 +2590,7 @@ class MainActivity : ComponentActivity() {
 
     @Composable private fun PrivacyScreen() {
         var step by remember { mutableIntStateOf(0) }
-        val sections = listOf("privacy_device", "privacy_network", "privacy_retention", "privacy_contact")
+        val sections = listOf("privacy_device", "privacy_network", "privacy_retention", "privacy_diagnostics", "privacy_contact")
         Caption(tr(sections[step]))
         Action(if (step == sections.lastIndex) tr("got_it") else tr("privacy_next"), key="privacy-next") {
             if (step == sections.lastIndex) back() else step++
@@ -2407,16 +2625,20 @@ class MainActivity : ComponentActivity() {
     }}
     @Composable private fun TimeshiftScreen(){
         val toggleFocus=remember{FocusRequester()}
-        ToggleSetting(tr("timeshift"),"timeshift-enabled",data.timeshiftEnabled,Modifier.focusRequester(toggleFocus)){
-            lifecycleScope.launch {
-                try {
-                    change{it.copy(timeshiftEnabled=!it.timeshiftEnabled)}
-                } catch(e:CancellationException){throw e} catch(e:Exception){error=safeError(e)}
-            }
-        }
+        Action(tr("timeshift"),Modifier.fillMaxWidth().focusRequester(toggleFocus),"timeshift-enabled",row=true,checked=timeshiftEnabled){setTimeshift(!timeshiftEnabled)}
+        if(timeshiftEnabled) TimeshiftSize(toggleFocus)
+    }
+    @Composable private fun PlaybackLogSettings(){
+        val status by playbackLog.status.collectAsState()
+        if(status.phase==PlaybackLog.Phase.FAILED) Caption(tr("diagnostic_log_failed"))
+        else if(status.limitReached) Caption(tr("diagnostic_log_limit"))
+        Action(tr("diagnostic_log_label"),Modifier.fillMaxWidth(),"diagnostic-log",row=true,
+            checked=status.phase==PlaybackLog.Phase.RECORDING,enabled=status.phase!=PlaybackLog.Phase.SAVING){togglePlaybackLog()}
+    }
+    @Composable private fun TimeshiftSize(toggleFocus:FocusRequester){
         var mb by remember{mutableIntStateOf(data.timeshiftMb)}
         var focused by remember{mutableStateOf(false)}
-        fun save(value:Int){mb=value.coerceIn(256,2048);timeshift.limitBytes=mb.toLong()*1024*1024;persist{it.copy(timeshiftMb=mb)}}
+        fun save(value:Int){mb=value.coerceIn(256,2048);if(::timeshift.isInitialized)timeshift.limitBytes=mb.toLong()*1024*1024;persist{it.copy(timeshiftMb=mb)}}
         Row(Modifier.fillMaxWidth().padding(top=T.gap),verticalAlignment=Alignment.CenterVertically){
             Text(tr("timeshift_limit"),Modifier.weight(1f),color=T.text,fontSize=T.body,fontWeight=FontWeight.SemiBold)
             val sizeLabel=if(mb<1024)tr("timeshift_mb",mb) else {
@@ -2434,7 +2656,7 @@ class MainActivity : ComponentActivity() {
                         if(k.action==AndroidKey.ACTION_DOWN)save(mb+if(k.keyCode==AndroidKey.KEYCODE_DPAD_RIGHT)256 else -256)
                         true
                     }else if(k.keyCode in listOf(AndroidKey.KEYCODE_DPAD_UP,AndroidKey.KEYCODE_DPAD_DOWN)){
-                        if(k.keyCode==AndroidKey.KEYCODE_DPAD_UP&&k.action==AndroidKey.ACTION_DOWN)toggleFocus.requestFocus()
+                        if(k.keyCode==AndroidKey.KEYCODE_DPAD_UP && k.action==AndroidKey.ACTION_DOWN && k.repeatCount==0)toggleFocus.requestFocus()
                         true
                     }else false
                 })
@@ -2445,11 +2667,12 @@ class MainActivity : ComponentActivity() {
             persist(updateTracks=true){it.copy(audioLanguage=when(it.audioLanguage){"ru"->"en";"en"->"";else->"ru"})}
         }
         ToggleSetting(tr("subtitles"),"subtitles",data.subtitles){persist(updateTracks=true){it.copy(subtitles=!it.subtitles)}}
-        Setting(tr("timeshift"),"timeshift"){openPanel("timeshift")}
         Caption(tr("audio_tracks_and_subtitles_depend_on_the_channel"))
+        Setting(tr("timeshift"),"timeshift"){openPanel("timeshift")}
+        PlaybackLogSettings()
     }
     @Composable private fun MoreScreen(){
-        if(playing!=null)Setting(if(player.isPlaying)tr("pause")else tr("resume"),"pause",""){togglePlayback();closePanels();controls=true}
+        if(playing!=null)Setting(if(player.isPlaying)tr("pause")else tr("resume"),"pause",""){togglePlayback("menu");closePanels();controls=true}
         ToggleSetting(tr("subtitles"),"subtitles",data.subtitles){persist(updateTracks=true){it.copy(subtitles=!it.subtitles)}}
         Setting(tr("recently_watched"),"history"){selectGroup(BuiltinGroups.RECENT)}
         Setting(tr("settings"),"settings"){openPanel("settings")}
@@ -2658,7 +2881,7 @@ class MainActivity : ComponentActivity() {
         LaunchedEffect(controls,a){while(controls&&a==null){liveNow=System.currentTimeMillis();delay(1000)}}
         // Read on each HUD tick, including while paused as the recording grows.
         val recorded=liveNow.let { if(local)recordedRange() else null }
-        val localSource=::player.isInitialized && player.currentMediaItem?.localConfiguration?.uri?.scheme=="tvwave-timeshift"
+        val localSource=local || readingRecording
         val instant = if (local) recorded?.let { it.target(seekDraft ?: it.cursor) } ?: localTime() else liveNow
         val channel = playing?.id
         val cached = programme(channel, instant)
@@ -2667,7 +2890,7 @@ class MainActivity : ComponentActivity() {
         val needsLookup = active && controls && a == null && channel != null && cached == null && data.sources.isNotEmpty()
         val extra by key(channel, minute, epgRevision, data.epgOffsets, needsLookup) {
             produceState(emptyList<Programme>()) {
-                if (needsLookup) value = withContext(Dispatchers.IO) {
+                if (needsLookup) value = readGuide {
                     repository.schedule(channel, minute, minute + 60_000L, 300, data.epgOffsets[channel] ?: 0)
                 }
             }

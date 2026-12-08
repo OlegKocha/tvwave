@@ -4,6 +4,9 @@ import android.os.SystemClock
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.uiautomator.By
+import androidx.test.uiautomator.Configurator
+import androidx.test.uiautomator.UiDevice
 import kotlinx.coroutines.*
 import org.junit.Assert.*
 import org.junit.Test
@@ -64,6 +67,96 @@ class EpgBackgroundTest {
         }.apply{isDaemon=true;start()}}
         override fun close(){gate.countDown();socket.close()}
     }
+    @Test fun weeklyCleanupAppearsAboveTheSourcesInSettingsAndKeepsCurrentListings() {
+        guard()
+        val device = UiDevice.getInstance(InstrumentationRegistry.getInstrumentation())
+        val automation = Configurator.getInstance()
+        val idle = automation.waitForIdleTimeout
+        automation.waitForIdleTimeout = 0
+        try {
+            Server(xml()).use { server ->
+                val source = legacyEpgSource(server.url).copy(name="Тестовый XMLTV")
+                val config = state(listOf(source))
+                val now = System.currentTimeMillis()
+                Repository(ctx).use { repo ->
+                    repo.save(config, resetCache=true)
+                    val db = repo.writableDatabase
+                    val staged = File(ctx.cacheDir,"weekly-guide-stage.db")
+                    try {
+                        EpgCache.stage(staged,xml().inputStream(),config.channels,source,now,{})
+                        EpgCache.install(db,staged,source,config)
+                    } finally { android.database.sqlite.SQLiteDatabase.deleteDatabase(staged) }
+                    db.execSQL("INSERT OR REPLACE INTO cache_maintenance VALUES (1,?)",arrayOf(now-8*86400000L))
+                    db.execSQL("""WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<400000)
+                        INSERT INTO guide_programme SELECT ?,'test1',i,i+1,'Expired','' FROM n""",arrayOf(source.id))
+                }
+                ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                    fun has(selector: androidx.test.uiautomator.BySelector): Boolean {
+                        val inst = InstrumentationRegistry.getInstrumentation()
+                        if (android.os.Build.VERSION.SDK_INT >= 33) inst.uiAutomation.clearCache()
+                        return device.hasObject(selector)
+                    }
+                    fun expect(selector: androidx.test.uiautomator.BySelector, message: String) {
+                        val end = SystemClock.uptimeMillis() + 10_000
+                        do {
+                            if (has(selector)) return
+                            SystemClock.sleep(40)
+                        } while (SystemClock.uptimeMillis() < end)
+                        val visible = device.findObjects(By.textContains("")).mapNotNull { it.text }.take(30)
+                        fail("$message. Visible: $visible")
+                    }
+                    fun focused(key: String) = expect(By.res(key).focused(true), "Expected focus on $key")
+                    expect(By.res("guide-brand"), "The guide did not open")
+                    device.pressDPadDown()
+                    device.pressBack()
+                    focused("group:Все каналы")
+                    device.pressBack()
+                    focused("main-tv")
+                    for (key in listOf("main-favourites","main-reminders","main-settings")) {
+                        device.pressDPadDown()
+                        focused(key)
+                    }
+                    device.pressDPadCenter()
+                    focused("playlists")
+                    device.pressDPadDown()
+                    focused("epg")
+                    device.pressDPadCenter()
+                    val firstSource = "epg-source:${source.id}"
+                    focused(firstSource)
+                    val progress = By.res("epg-cleanup-progress")
+                    assertFalse(has(progress))
+                    scenario.onActivity { EpgUpdateService.enqueue(it,listOf(source.id)) }
+                    expect(progress, "Weekly cleanup must be visible in guide settings")
+                    val percent = By.text(java.util.regex.Pattern.compile("(?:[1-9]|[1-9][0-9])%"))
+                    expect(percent, "A completed batch must advance the percentage")
+                    val bar = device.findObjects(progress).single().visibleBounds
+                    val title = device.findObject(By.text("Телепрограммы")).visibleBounds
+                    val row = device.findObject(By.res(firstSource).focused(true)).visibleBounds
+                    assertTrue("The bar belongs under the title and above the source list",
+                        bar.top >= title.bottom && bar.bottom <= row.top && bar.left >= title.left)
+                    assertFalse("The programme grid must not show a second bar",
+                        has(By.res("guide").hasDescendant(progress)))
+                    if (InstrumentationRegistry.getArguments().getString("screenshot") == "true") {
+                        assertTrue(device.takeScreenshot(File(ctx.getExternalFilesDir(null),"weekly-cleanup-settings.png")))
+                    }
+                    waitFor { server.requests.get() > 0 }
+                    waitFor { EpgUpdateService.state.value.cleanup == null && !has(progress) }
+                    Repository(ctx).use { repo ->
+                        assertEquals(1L,android.database.DatabaseUtils.queryNumEntries(repo.readableDatabase,"guide_programme"))
+                        assertEquals("Background programme",repo.schedule(config.channels.single().id,now,now+1).single().title)
+                        assertTrue(CacheMaintenance.lastSuccess(repo.readableDatabase)>=now)
+                    }
+                    server.gate.countDown()
+                    waitFor { EpgUpdateService.pending(ctx).isEmpty() && !EpgUpdateService.state.value.running }
+                    assertTrue(EpgUpdateService.state.value.failures.isEmpty())
+                }
+            }
+        } finally {
+            automation.waitForIdleTimeout = idle
+            cancel()
+        }
+    }
+
     @Test fun automaticRefreshUsesTheSchedulerAndPublishesUsableListings() {
         guard()
         Server(xml()).use { server ->

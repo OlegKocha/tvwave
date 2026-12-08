@@ -6,9 +6,9 @@ import java.util.TreeMap
 /** The primary schedule stays directly addressable. Fallback rows are represented by runs of
  * consecutive accepted start keys in their original schedule; titles/descriptions stay in one place. */
 internal object EpgMerge {
-    fun rebuild(db: SQLiteDatabase, ranked: Map<String,List<EpgBinding>>) {
+    fun rebuild(db: SQLiteDatabase, ranked: Map<String,List<EpgBinding>>, onProgress: ((Int) -> Unit)? = null) {
         db.delete("guide_extra",null,null)
-        writeIntervals(db,ranked)
+        writeIntervals(db,ranked,onProgress)
     }
 
     /** The catalogue and bindings are unchanged. Only channels with an edited
@@ -24,9 +24,10 @@ internal object EpgMerge {
         writeIntervals(db,affected)
     }
 
-    private fun writeIntervals(db:SQLiteDatabase,ranked:Map<String,List<EpgBinding>>){
+    private fun writeIntervals(db:SQLiteDatabase,ranked:Map<String,List<EpgBinding>>,onProgress:((Int)->Unit)?=null){
         val groups = ranked.entries.filter { it.value.size > 1 }.groupBy({ it.value }, { it.key })
         db.compileStatement("INSERT INTO guide_extra VALUES (?,?,?,?,?)").use { insert ->
+            var finished = 0
             for ((bindings, channels) in groups) {
                 val covered = TreeMap<Long,Long>()
                 for ((priority, binding) in bindings.withIndex()) {
@@ -74,6 +75,8 @@ internal object EpgMerge {
                     }
                     finishRun()
                 }
+                finished++
+                onProgress?.invoke(finished * 100 / groups.size)
             }
         }
     }

@@ -47,6 +47,7 @@ object L10n {
 fun tr(key:String,vararg args:Any?):String=L10n.text(key,*args)
 
 class TvWaveApplication:Application() {
+    internal val playbackLog by lazy { PlaybackLog(this) }
     override fun onCreate(){super.onCreate();L10n.initialize(this);UpdateCache.cleanAsync(this)}
 }
 

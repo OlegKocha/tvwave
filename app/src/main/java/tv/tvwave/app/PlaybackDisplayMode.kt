@@ -13,11 +13,15 @@ import kotlin.math.abs
 
 /** Amlogic IPTV frequently omits frameRate in Format. Measure PTS, not network arrival timing.
  * Request only a same-resolution HDMI mode for this playback window; never change OS settings. */
-class PlaybackDisplayMode(private val activity:Activity,player:ExoPlayer):VideoFrameMetadataListener {
+class PlaybackDisplayMode(private val activity:Activity,private val player:ExoPlayer):VideoFrameMetadataListener {
     private val supported=Build.HARDWARE.contains("amlogic",ignoreCase=true)
     private val main=Handler(Looper.getMainLooper())
     private var foreground=false
     private var requested=false
+    var requestedHz: Float? = null
+        private set
+    var measuredFps: String = "unknown"
+        private set
     private var originalMode=0
     private var rate=0.0
     private var previous=Long.MIN_VALUE
@@ -28,8 +32,48 @@ class PlaybackDisplayMode(private val activity:Activity,player:ExoPlayer):VideoF
     private var released=false
     @Volatile private var generation=0
     private var frameGeneration=-1
+    @Volatile private var tracing=false
+    private var lastPts=Long.MIN_VALUE
+    private var lastRelease=Long.MIN_VALUE
+    private var samples=0
+    private var ptsGaps=0
+    private var releaseGaps=0
+    private var cadenceUs=0L
+    private var cadenceIntervals=0
+    private var maxPtsUs=0L
+    private var maxReleaseNs=0L
+    fun traceFrames(enabled:Boolean){
+        if(tracing==enabled)return
+        tracing=enabled;resetFrameTrace()
+        if(!supported){if(enabled)player.setVideoFrameMetadataListener(this) else player.clearVideoFrameMetadataListener(this)}
+    }
+    @Synchronized fun resetFrameTrace(){
+        lastPts=Long.MIN_VALUE;lastRelease=Long.MIN_VALUE
+        measuredFps="unknown"
+        samples=0;ptsGaps=0;releaseGaps=0;cadenceUs=0;cadenceIntervals=0;maxPtsUs=0;maxReleaseNs=0
+    }
+    @Synchronized private fun trace(pts:Long,releaseNs:Long){
+        if(lastPts!=Long.MIN_VALUE){
+            val deltaPts=pts-lastPts;val deltaRelease=releaseNs-lastRelease
+            if(deltaPts in 10_000L..100_000L){cadenceUs+=deltaPts;cadenceIntervals++}
+            if(deltaPts>100_000)ptsGaps++
+            if(deltaRelease>100_000_000)releaseGaps++
+            maxPtsUs=maxOf(maxPtsUs,deltaPts);maxReleaseNs=maxOf(maxReleaseNs,deltaRelease)
+        }
+        samples++;lastPts=pts;lastRelease=releaseNs
+    }
+    @Synchronized fun frameSample():String{
+        // IPTV often omits Format.frameRate. Estimate content cadence from media timestamps.
+        val fps=if(cadenceIntervals>0)java.lang.String.format(java.util.Locale.ROOT,"%.2f",1_000_000.0*cadenceIntervals/cadenceUs) else "unknown"
+        if (cadenceIntervals > 0) measuredFps = fps
+        val result="framesScheduled=$samples measuredPtsFps=$fps ptsGapsOver100ms=$ptsGaps maxPtsGapMs=${maxPtsUs/1000} scheduledGapsOver100ms=$releaseGaps maxScheduledGapMs=${maxReleaseNs/1_000_000}"
+        samples=0;ptsGaps=0;releaseGaps=0;cadenceUs=0;cadenceIntervals=0;maxPtsUs=0;maxReleaseNs=0
+        return result
+    }
     init{if(supported)player.setVideoFrameMetadataListener(this)}
     override fun onVideoFrameAboutToBeRendered(pts:Long,releaseTimeNs:Long,format:Format,mediaFormat:MediaFormat?){
+        if(tracing)trace(pts,releaseTimeNs)
+        if(!supported)return
         val currentGeneration=generation
         if(frameGeneration!=currentGeneration){frameGeneration=currentGeneration;previous=Long.MIN_VALUE;intervals.clear();stable=0;reported=0.0}
         val delta=pts-previous;previous=pts
@@ -58,10 +102,12 @@ class PlaybackDisplayMode(private val activity:Activity,player:ExoPlayer):VideoF
         val attrs=activity.window.attributes
         if(attrs.preferredDisplayModeId==mode.modeId)return
         if(!requested){originalMode=attrs.preferredDisplayModeId;requested=true}
+        requestedHz=mode.refreshRate
         attrs.preferredDisplayModeId=mode.modeId;activity.window.attributes=attrs
         Log.i("TVWavePlayback","display requestedHz=${mode.refreshRate} measuredFps=$rate mode=${mode.modeId}")
     }
     private fun restore(){
+        requestedHz=null
         if(requested){val attrs=activity.window.attributes;attrs.preferredDisplayModeId=originalMode;activity.window.attributes=attrs;requested=false}
     }
     fun release(){restore();released=true;main.removeCallbacksAndMessages(null)}

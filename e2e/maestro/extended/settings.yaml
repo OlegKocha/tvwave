@@ -19,6 +19,67 @@ appId: tv.tvwave.app.debug
 - assertVisible:
     id: subtitles
     checked: true
+- pressKey: Remote Dpad Down
+- assertVisible:
+    id: timeshift
+    focused: true
+- pressKey: Remote Dpad Center
+- assertVisible:
+    id: timeshift-enabled
+    focused: true
+    checked: true
+- pressKey: Remote Dpad Center
+- assertVisible:
+    id: timeshift-enabled
+    checked: false
+- assertNotVisible:
+    id: timeshift-size
+- pressKey: Remote Dpad Center
+- assertVisible:
+    id: timeshift-enabled
+    checked: true
+- assertVisible:
+    id: timeshift-size
+- pressKey: back
+- assertVisible:
+    id: timeshift
+    focused: true
+- pressKey: Remote Dpad Down
+- assertVisible:
+    id: diagnostic-log
+    focused: true
+    checked: false
+- assertNotVisible: 'Включите перед просмотром.*'
+- pressKey: Remote Dpad Center
+- assertVisible:
+    id: diagnostic-log
+    checked: true
+- assertNotVisible: 'Идёт запись.*'
+- pressKey: Remote Dpad Center
+- assertNotVisible:
+    id: diagnostic-log-share
+- assertNotVisible: 'Файл:.*'
+- assertVisible:
+    id: diagnostic-log
+    focused: true
+    checked: false
+- pressKey: Remote Dpad Center
+- assertVisible:
+    id: diagnostic-log
+    checked: true
+- stopApp
+- runFlow: ../open-epg.yaml
+- pressKey: back
+- repeat:
+    times: 2
+    commands:
+      - pressKey: Remote Dpad Down
+- pressKey: Remote Dpad Center
+- assertVisible:
+    id: diagnostic-log
+    checked: false
+- assertNotVisible:
+    id: diagnostic-log-share
 - pressKey: back
 - pressKey: Remote Dpad Down
 - pressKey: Remote Dpad Center

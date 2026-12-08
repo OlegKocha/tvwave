@@ -17,7 +17,8 @@ class IlookTimeshiftTest {
         val ctx=InstrumentationRegistry.getInstrumentation().targetContext
         check(ctx.packageName=="tv.tvwave.app.debug")
         check(android.os.Build.MODEL.contains("sdk")||android.os.Build.FINGERPRINT.contains("generic"))
-        val fixture=File(ctx.getExternalFilesDir(null),"provider-test.m3u")
+        val measureLive=InstrumentationRegistry.getArguments().getString("measureLive")=="true"
+        val fixture=if(measureLive)File(ctx.filesDir,"timeshift-comparison.m3u") else File(ctx.getExternalFilesDir(null),"provider-test.m3u")
         assumeTrue("Private provider fixture required",fixture.exists())
         val direct=InstrumentationRegistry.getArguments().getString("direct")=="true"
         val raw=fixture.readText();val id=java.util.UUID.randomUUID().toString();val channels=M3u.parse(raw,id)
@@ -45,31 +46,39 @@ class IlookTimeshiftTest {
                 val only=InstrumentationRegistry.getArguments().getString("channel")
                 if(only!=null&&channel.name.substringAfterLast(" ")!=only)continue
                 call("tune",channel,true)
-                if(direct){
-                    await("Direct HLS playback",120000){player{it.isPlaying}}
-                    repeat(3){ sample ->
-                        var baseline=0
-                        player{baseline=it.videoDecoderCounters?.renderedOutputBufferCount?:0;true}
-                        SystemClock.sleep(10000)
-                        player{report.appendText("${channel.name}: direct sample=$sample rendered=${(it.videoDecoderCounters?.renderedOutputBufferCount?:0)-baseline} state=${it.playbackState} playing=${it.isPlaying} buffer=${it.totalBufferedDuration} error=${it.playerError?.errorCode}\n");true}
-                        verifyFrames("Direct video sample $sample",baseline)
+                if(direct || measureLive){
+                    await("Direct HLS playback",120000){player{it.isPlaying && it.currentMediaItem?.localConfiguration?.uri?.toString()==channel.url}}
+                    if(!direct)await("History from player bytes",90000){field<Timeshift>("timeshift").active}
+                    var stalls=0
+                    val listener=object:androidx.media3.common.Player.Listener {
+                        override fun onPlaybackStateChanged(state:Int){if(state==androidx.media3.common.Player.STATE_BUFFERING)stalls++}
                     }
+                    player{it.addListener(listener);true}
+                    try {
+                        repeat(3){ sample ->
+                            var baseline=0;var dropped=0;var beforeStalls=0
+                            player{baseline=it.videoDecoderCounters?.renderedOutputBufferCount?:0;dropped=it.videoDecoderCounters?.droppedBufferCount?:0;beforeStalls=stalls;true}
+                            SystemClock.sleep(10000)
+                            player{report.appendText("sample=$sample cached=${!direct} rendered=${(it.videoDecoderCounters?.renderedOutputBufferCount?:0)-baseline} dropped=${(it.videoDecoderCounters?.droppedBufferCount?:0)-dropped} rebuffers=${stalls-beforeStalls} bufferMs=${it.totalBufferedDuration}\n");true}
+                            verifyFrames("Direct video sample $sample",baseline)
+                        }
+                    }finally{player{it.removeListener(listener);true}}
                     continue
                 }
                 var lastLog=0L
-                await("${channel.name}: HLS local playback",120000){
+                await("${channel.name}: direct HLS with Timeshift",120000){
                     if(SystemClock.elapsedRealtime()-lastLog>5000){
                         lastLog=SystemClock.elapsedRealtime()
                         val w=field<Timeshift>("timeshift").window
                         player{report.appendText("loading: window=${w.end-w.start}ms bytes=${w.bytes} state=${it.playbackState} playWhenReady=${it.playWhenReady} error=${it.playerError?.errorCode}\n");true}
                     }
-                    player{it.isPlaying&&it.currentMediaItem?.localConfiguration?.uri?.scheme=="tvwave-timeshift"}
+                    field<Timeshift>("timeshift").active && player{it.isPlaying&&it.currentMediaItem?.localConfiguration?.uri?.toString()==channel.url}
                 }
                 var framesBefore=0
                 player { framesBefore=it.videoDecoderCounters?.renderedOutputBufferCount?:0; true }
                 verifyFrames("Video frames advance",framesBefore)
                 val ring=field<Timeshift>("timeshift")
-                report.appendText("${channel.name}: actual HLS local playback confirmed\n")
+                report.appendText("${channel.name}: actual direct HLS with Timeshift confirmed\n")
                 val end=ring.window.end
                 call("pausePlayback");val paused=call("localTime") as Long
                 await("Capture while paused",90000){ring.window.end>end+5000}
@@ -138,7 +147,7 @@ class IlookTimeshiftTest {
                 report.appendText("pause stable, capture continues; rewind ${(before-after)/1000}s; bytes=${ring.window.bytes}\n")
                 call("returnToLive",channel)
                 await("Return to HLS default live position") { player {
-                    if (!it.isPlaying || it.currentTimeline.isEmpty || it.currentMediaItem?.localConfiguration?.uri?.scheme!="tvwave-timeshift") false
+                    if (!it.isPlaying || it.currentTimeline.isEmpty || it.currentMediaItem?.localConfiguration?.uri?.toString()!=channel.url) false
                     else {
                         val live=it.currentTimeline.getWindow(0,androidx.media3.common.Timeline.Window()).defaultPositionMs
                         kotlin.math.abs(it.currentPosition-live)<5000

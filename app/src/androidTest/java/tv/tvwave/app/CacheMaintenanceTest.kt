@@ -49,6 +49,43 @@ class CacheMaintenanceTest {
         assertTrue(CacheMaintenance.clean(db,state,now+EpgRetention.WEEK_MS))
         assertTrue(titles(db).isEmpty())
     }
+    @Test fun partialCleanupReportsWorkAndRollsBackOnInterruption() = database { db, _ ->
+        val cutoff = EpgRetention.cutoff(now)
+        val active = state.copy(epgSources = state.sources.take(1))
+        db.execSQL("""WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<10000)
+            INSERT INTO guide_programme SELECT 'a','one',?-i,?,'old','' FROM n""", arrayOf(cutoff,cutoff))
+        add(db,"a","future",now,now+3600000)
+        val stages = mutableListOf<Int>()
+        try {
+            CacheMaintenance.clean(db,active,now) { step ->
+                if (step.stage == CleanupStage.EXPIRED && (step.percent ?: 0) > 0)
+                    throw kotlinx.coroutines.CancellationException()
+            }
+            fail("Expected interruption after the first batch")
+        } catch (_: kotlinx.coroutines.CancellationException) { }
+        assertEquals(10001L,android.database.DatabaseUtils.queryNumEntries(db,"guide_programme"))
+        assertEquals(0L,CacheMaintenance.lastSuccess(db))
+        assertTrue(CacheMaintenance.clean(db,active,now) { step ->
+            if (step.stage == CleanupStage.EXPIRED) stages.add(requireNotNull(step.percent))
+        })
+        assertEquals(0,stages.first())
+        assertTrue(stages.any { it in 1..99 })
+        assertEquals(stages.sorted(),stages)
+        assertEquals(100,stages.last())
+        assertEquals(listOf("future"),titles(db))
+        assertFalse(CacheMaintenance.clean(db,active,now) { fail("Unexpected progress when cleanup is not due") })
+    }
+
+    @Test fun restartAfterWeeklyScanFinishesThePendingFilter() = database { db, _ ->
+        CacheMaintenance.filterSchedules(db,state)
+        add(db,"a","unmatched",now,now+3600000)
+        assertTrue(CacheMaintenance.clean(db,state,now))
+        assertFalse(CacheMaintenance.clean(db,state,now+1))
+        assertTrue(CacheMaintenance.filterSchedules(db,state))
+        assertTrue(titles(db).isEmpty())
+        assertFalse(CacheMaintenance.filterSchedules(db,state))
+    }
+
     @Test fun failedCleanupRollsBackAndIsRetried()=database{db,_->
         add(db,"a","old",now-10*86400000,now-9*86400000)
         db.execSQL("CREATE TRIGGER fail_cleanup BEFORE DELETE ON guide_programme BEGIN SELECT RAISE(ABORT,'test'); END")
