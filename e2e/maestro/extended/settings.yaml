@@ -85,6 +85,17 @@ appId: tv.tvwave.app.debug
 - pressKey: Remote Dpad Center
 - assertVisible: 'Для просмотра достаточно стрелок, OK и кнопки «Назад».'
 - pressKey: back
+- assertVisible:
+    id: remote
+    focused: true
+- pressKey: Remote Dpad Center
+- assertVisible:
+    id: panel-back
+    focused: true
+- pressKey: Remote Dpad Center
+- assertVisible:
+    id: remote
+    focused: true
 - pressKey: Remote Dpad Down
 - pressKey: Remote Dpad Center
 - assertVisible:

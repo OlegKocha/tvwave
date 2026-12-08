@@ -31,8 +31,9 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.gestures.BringIntoViewSpec
+import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -118,6 +119,8 @@ import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 private val LocalPanelPage = staticCompositionLocalOf<String?> { null }
+// Scroll the settings list just far enough to reveal a row that is off screen.
+private object SettingsScrollSpec : BringIntoViewSpec
 
 @androidx.annotation.OptIn(markerClass = [androidx.media3.common.util.UnstableApi::class])
 class MainActivity : ComponentActivity() {
@@ -312,6 +315,7 @@ class MainActivity : ComponentActivity() {
     private var pauseHandoff: Job?=null
     private val readingRecording get()=::player.isInitialized && player.currentMediaItem?.localConfiguration?.uri?.scheme=="tvwave-timeshift"
     private val localPlayback get()=::player.isInitialized && timeshift.active && (readingRecording || liveCapture!=null && player.currentMediaItem?.localConfiguration?.tag===liveCapture)
+    private fun bufferingLabel() = tr(if (readingRecording) "opening_timeshift" else "connecting_m225")
     private fun directTime(): Long? {
         val media=(player.currentManifest as? androidx.media3.exoplayer.hls.HlsManifest)?.mediaPlaylist ?: return null
         return liveCapture?.origin(media)?.plus(player.currentPosition)
@@ -336,6 +340,13 @@ class MainActivity : ComponentActivity() {
         val saved=timeshift.window
         val first=maxOf(saved.start,firstViewed ?: return null)
         if (!readingRecording) {
+            val held = localPauseTime
+            if (held != null && !player.playWhenReady) {
+                if (saved.end <= first) return null
+                val cursor = held.coerceIn(first, saved.end - 1)
+                val end = (liveClockOffset + SystemClock.elapsedRealtime()).coerceIn(cursor, saved.end - 1)
+                return RecordedRange(saved.start, first, end, cursor)
+            }
             val time=directTime() ?: return null
             val end=minOf(saved.end-1, time)
             if(end<first)return null
@@ -541,6 +552,7 @@ class MainActivity : ComponentActivity() {
                 updatePlayback()
             }
             override fun onIsPlayingChanged(isPlaying: Boolean) { updatePlayback() }
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) { updatePlayback() }
             override fun onVideoSizeChanged(videoSize: VideoSize) { videoHeight=videoSize.height }
             override fun onPlayerError(e: PlaybackException) { recoverPlayback(e) }
         })
@@ -553,7 +565,13 @@ class MainActivity : ComponentActivity() {
                 if(firstViewed==null && capture.rendered)firstViewed=directTime()
             }
         }
-        playback=when { player.playerError!=null -> "error"; player.playbackState==Player.STATE_BUFFERING -> "buffering"; player.isPlaying -> "playing"; player.playbackState==Player.STATE_READY -> "paused"; else -> "stopped" }
+        playback=when {
+            player.playerError != null -> "error"
+            player.playbackState == Player.STATE_BUFFERING -> if (player.playWhenReady) "buffering" else "paused"
+            player.isPlaying -> "playing"
+            player.playbackState == Player.STATE_READY -> "paused"
+            else -> "stopped"
+        }
         if(playback!="playing")controls=true
         if(playback=="playing"){
             recoveryStatus="";playbackError="";bufferingJob?.cancel();bufferingJob=null
@@ -867,33 +885,29 @@ class MainActivity : ComponentActivity() {
         val trace = playbackLog.trace
         val started = if (trace != null) SystemClock.elapsedRealtime() else 0L
         if(archiveSession!=null)archivePosition=currentArchivePosition()
-        val time=if(readingRecording && localPlayback)localTime() else if(liveCapture?.rendered==true)directTime() else null
+        val time=localPauseTime ?: if(readingRecording && localPlayback)localTime() else if(liveCapture?.rendered==true)directTime() else null
         player.pause()
         if(time==null)return
         leaveLive(time);localPauseTime=time
+        val onDisk = time in timeshift.window.start until timeshift.window.end
+        trace?.apply { begin("pause", onDisk, started); cancel("held_existing_frame") }
         if(!readingRecording){
             val capture=liveCapture ?: return
-            val onDisk = time in timeshift.window.start until timeshift.window.end
-            val entry = trace?.begin("pause", onDisk, started)
-            if(onDisk)openRecording(time,false,entry)
+            // Hold the current decoder and surface. Only the recorder needs to
+            // change how it obtains future segments while the viewer is paused.
+            if(onDisk)capture.replay=true
             else {
-                // The paused frame may belong to a segment still being delivered. Keep the
-                // native pause until that exact position is available from the recorder.
                 pauseHandoff?.cancel()
                 pauseHandoff=lifecycleScope.launch {
-                    val saved=timeshift.awaitRecorded(time)
+                    timeshift.awaitRecorded(time)
                     if(liveCapture===capture && !player.playWhenReady && !readingRecording){
-                        val target=maxOf(time,saved.start)
-                        localPauseTime=target
-                        if(target!=time)message=tr("timeshift_expired")
-                        openRecording(target,false,entry)
+                        capture.replay=true
                     }
                 }
             }
-        } else trace?.apply { begin("pause",true,started); cancel("held_existing_frame") }
+        }
     }
     private fun resumePlayback(resetRecovery:Boolean=true){
-        if (pauseHandoff?.isActive == true) playbackLog.trace?.cancel("resumed_while_waiting")
         pauseHandoff?.cancel();pauseHandoff=null
         val a=archiveSession
         if (a==null && timeshiftEnabled && liveCapture==null && player.currentMediaItem?.localConfiguration?.tag is PlaybackCapture) {
@@ -906,10 +920,16 @@ class MainActivity : ComponentActivity() {
         else {
             if(localPlayback){
                 localPauseTime?.let { pause ->
-                    if(!readingRecording && pause < timeshift.window.end)openRecording(pause.coerceAtLeast(timeshift.window.start),true)
-                    else if(pause<timeshift.window.start){openRecording(timeshift.window.start,true);message=tr("timeshift_expired")}
-                };localPauseTime=null
+                    val saved = timeshift.window
+                    if (pause < saved.start) {
+                        openRecording(saved.start,true)
+                        message=tr("timeshift_expired")
+                    } else if (!readingRecording && pause < saved.end) {
+                        openRecording(pause,true,playbackLog.trace?.begin("resume",true))
+                    }
+                }
             }
+            localPauseTime=null
             player.play()
         }
     }
@@ -961,7 +981,11 @@ class MainActivity : ComponentActivity() {
         if(channel==null)return
         if(localPlayback&&channel.id==playing?.id){
             seekDraft=null;localPauseTime=null;timeshiftDelayed=false
-            if(readingRecording)playProvider(channel,true) else {player.seekToDefaultPosition();player.play()}
+            if(readingRecording)playProvider(channel,true) else {
+                liveCapture?.replay=false
+                player.seekToDefaultPosition()
+                player.play()
+            }
             controls=true;interaction++;return
         }
         cancelArchiveLoad();archiveInitialPosition=null;pendingProgramme=null;archiveEnded=false;seekDraft=null;archiveSession=null
@@ -1836,6 +1860,7 @@ class MainActivity : ComponentActivity() {
         // Scale dp and sp together. Keep the persisted fontPercent key for existing backups.
         CompositionLocalProvider(LocalDensity provides Density(density.density*fontPercent/100f,density.fontScale)){AppContent()}
     }
+    @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
     @Composable private fun AppContent(){
         val rootFocus=remember{FocusRequester()}
         LaunchedEffect(loaded && data.playlists.isNotEmpty()){
@@ -2006,8 +2031,16 @@ class MainActivity : ComponentActivity() {
                 val panel=if(right)screen else lastPanel
                 AnimatedVisibility(visible=right,enter=fadeIn(tween(T.menuMotionMs)),exit=fadeOut(tween(T.menuMotionMs))){Box(Modifier.fillMaxSize().background(T.veil))}
                 AnimatedVisibility(visible=right,enter=slideInHorizontally(tween(T.menuMotionMs)){it}+fadeIn(tween(T.menuMotionMs)),exit=slideOutHorizontally(tween(T.menuMotionMs)){it}+fadeOut(tween(T.menuMotionMs))){
-                    AnimatedContent(targetState=panel,transitionSpec={fadeIn(tween(T.menuMotionMs)) togetherWith fadeOut(tween(T.menuMotionMs))},label="panel-page"){page->
-                        CompositionLocalProvider(LocalPanelPage provides page){Box(Modifier.fillMaxSize().focusProperties{canFocus=right&&page==screen}){Drawer()}}
+                    val settingsScroll = rememberScrollState()
+                    key(panel) {
+                        CompositionLocalProvider(
+                            LocalPanelPage provides panel,
+                            LocalBringIntoViewSpec provides if (panel == "settings") SettingsScrollSpec else LocalBringIntoViewSpec.current
+                        ) {
+                            Box(Modifier.fillMaxSize().focusProperties { canFocus = right && panel == screen }) {
+                                Drawer(settingsScroll)
+                            }
+                        }
                     }
                 }
                 if(screen=="search")UnifiedSearch()
@@ -2068,7 +2101,9 @@ class MainActivity : ComponentActivity() {
     @Composable private fun Action(label:String,modifier:Modifier=Modifier,key:String=label,enabled:Boolean=true,row:Boolean=false,value:String="",subtitle:String="",icon:String?=null,checked:Boolean?=null,onClick:()->Unit){
         val interactionSource=remember{MutableInteractionSource()}
         var focused by remember{mutableStateOf(false)}
-        val requester=remember{FocusRequester()};val page=LocalPanelPage.current?:screen
+        val requester=remember{FocusRequester()}
+        val panelPage = LocalPanelPage.current
+        val page = panelPage ?: screen
         val interactive=enabled && page==screen
         // A fast validation can finish between frames without changing interactive in composition.
         // Enter this effect only on success so editing the URL never steals focus from the field.
@@ -2088,7 +2123,10 @@ class MainActivity : ComponentActivity() {
             if(key==wanted&&interactive&&windowReady&&page !in listOf("reminders","search")){
                 // Android pickers and the on-screen keyboard can return the TV to touch mode.
                 if (needsRemoteFocus) inputMode.requestInputMode(androidx.compose.ui.input.InputMode.Keyboard)
-                // Lazy items and animated panels may be placed a frame later.
+                if (panelPage != null && page != "groups" && page != "main") {
+                    if (runCatching { requester.requestFocus() }.getOrDefault(false)) return@LaunchedEffect
+                }
+                // Lazy items and returning Android windows may need another layout pass.
                 repeat(5){delay(60);if(runCatching{requester.requestFocus()}.getOrDefault(false))return@LaunchedEffect}
             }
         }
@@ -2216,7 +2254,7 @@ class MainActivity : ComponentActivity() {
                         data.sources.isEmpty() -> tr("add_xmltv_in_programme_guide_settings")
                         else -> tr("no_programme_for_this_channel_at_the_selected_time")
                     },modifier=Modifier.weight(1f,fill=false),color=T.muted,fontSize=T.description,maxLines=3,overflow=TextOverflow.Ellipsis)
-                    Text(when(playback){"buffering"->tr("connecting_m225");"error"->recoveryStatus.ifEmpty{playbackError};"paused"->tr("pause");else->tr("live_tv")},Modifier.background(T.raised,RoundedCornerShape(T.radius)).padding(horizontal=T.small,vertical=T.tiny),color=if(playback=="error")T.danger else T.text,fontSize=T.micro)
+                    Text(when(playback){"buffering"->bufferingLabel();"error"->recoveryStatus.ifEmpty{playbackError};"paused"->tr("pause");else->tr("live_tv")},Modifier.background(T.raised,RoundedCornerShape(T.radius)).padding(horizontal=T.small,vertical=T.tiny),color=if(playback=="error")T.danger else T.text,fontSize=T.micro)
                 }
                 // Leave room for the focus outline to the left of the preview/number baseline.
                 Column(Modifier.fillMaxWidth().padding(start=T.safe-T.small,end=T.safe).padding(top=T.tableTop,bottom=T.footerSpace).fillMaxHeight()){
@@ -2372,7 +2410,7 @@ class MainActivity : ComponentActivity() {
             Setting(tr("settings"),"main-settings"){openPanel("settings")}
         }
     }
-    @Composable private fun BoxScope.Drawer(){
+    @Composable private fun BoxScope.Drawer(settingsScroll: ScrollState){
         val page=LocalPanelPage.current?:screen
         if (page == "backupBrowser") {
             fun clearReview() {
@@ -2407,7 +2445,7 @@ class MainActivity : ComponentActivity() {
                 "guideMatch" -> GuideMatch()
                 "epgMatchCatalog" -> MatchCatalog()
                 "updates" -> Column(Modifier.weight(1f).padding(T.focusGap),verticalArrangement=Arrangement.spacedBy(T.small)){UpdateScreen()}
-                else -> Column(Modifier.weight(1f).verticalScroll(remember(page){androidx.compose.foundation.ScrollState(0)}).padding(T.focusGap),verticalArrangement=Arrangement.spacedBy(T.tiny)){
+                else -> Column(Modifier.weight(1f).verticalScroll(if(page=="settings")settingsScroll else rememberScrollState()).padding(T.focusGap),verticalArrangement=Arrangement.spacedBy(T.tiny)){
                     if(page!="source")Notice()
                     when(page){
                         "epgOrder"->EpgOrderScreen();"epgOffset"->EpgOffsetScreen();"playlistEpg"->PlaylistEpgScreen();"phone"->PhoneScreen();"source"->SourceScreen();"settings"->SettingsScreen();"playlists"->PlaylistsScreen()
@@ -2435,7 +2473,9 @@ class MainActivity : ComponentActivity() {
     @Composable private fun AppearanceScreen(){
         val languageFocus=remember{FocusRequester()}
         val requester=remember{FocusRequester()};var focused by remember{mutableStateOf(false)}
-        LaunchedEffect(Unit){delay(80);requester.requestFocus()}
+        LaunchedEffect(Unit) {
+            if ((panelFocus["appearance"] ?: defaultFocus("appearance")) == "font-size") requester.requestFocus()
+        }
         Row(Modifier.fillMaxWidth().padding(top=T.gap),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(T.small)){
             Text(tr("interface_scale"),Modifier.weight(1f),color=T.text,fontSize=T.body,fontWeight=FontWeight.SemiBold)
             Text("${fontPercent}%",Modifier.testTag("font-value"),color=T.accent,fontSize=T.body)
@@ -2749,7 +2789,7 @@ class MainActivity : ComponentActivity() {
             if(playing==null)Box(Modifier.offset(x=T.safe,y=T.previewTop).width(previewWidth).height(T.previewHeight).background(T.surface,RoundedCornerShape(T.previewRadius)),contentAlignment=Alignment.Center){Caption(tr("live_tv_is_not_playing"))}
             Text(tr("programme_details"),Modifier.offset(x=T.safe,y=T.top),color=T.muted,fontSize=T.caption)
             Column(Modifier.offset(x=T.safe,y=T.previewTop+T.previewHeight+T.small).width(previewWidth),verticalArrangement=Arrangement.spacedBy(T.tiny)){
-                Text(if(playing==null)tr("channel_is_not_playing")else if(playback=="playing")tr("live_tv_continues")else if(playback=="paused")tr("live_tv_paused")else tr("connecting_to_live_tv"),Modifier.testTag("details-playback"),color=T.muted,fontSize=T.micro)
+                Text(if(playing==null)tr("channel_is_not_playing")else if(playback=="playing")tr("live_tv_continues")else if(playback=="paused")tr("live_tv_paused")else if(playback=="buffering" && readingRecording)bufferingLabel() else tr("connecting_to_live_tv"),Modifier.testTag("details-playback"),color=T.muted,fontSize=T.micro)
                 Text(playing?.name.orEmpty(),Modifier.testTag("details-live-channel"),color=T.text,fontSize=T.caption,maxLines=2,overflow=TextOverflow.Ellipsis)
                 Text(if(info.canScrollForward)tr("read_description")else tr("end_of_description"),Modifier.testTag("details-scroll-position"),color=T.muted,fontSize=T.micro)
             }
@@ -2908,7 +2948,7 @@ class MainActivity : ComponentActivity() {
         }
         BoxWithConstraints(Modifier.fillMaxSize()){
             val hudMinimum=maxHeight*T.hudFraction
-            if(!archiveLoading&&!(archiveSession!=null&&playback=="buffering")&&((playback!="playing"&&playback!="paused")||recoveryStatus.isNotEmpty()))Text(recoveryStatus.ifEmpty{when(playback){"buffering"->tr("connecting_m225");"paused"->tr("pause");"error"->playbackError;else->tr("playback_stopped")}},Modifier.align(Alignment.Center).widthIn(max=T.recoveryWidth).testTag("playback-status").background(T.hud,RoundedCornerShape(T.radius)).padding(T.pad),color=T.text,fontSize=T.body)
+            if(!archiveLoading&&!(archiveSession!=null&&playback=="buffering")&&((playback!="playing"&&playback!="paused")||recoveryStatus.isNotEmpty()))Text(recoveryStatus.ifEmpty{when(playback){"buffering"->bufferingLabel();"paused"->tr("pause");"error"->playbackError;else->tr("playback_stopped")}},Modifier.align(Alignment.Center).widthIn(max=T.recoveryWidth).testTag("playback-status").background(T.hud,RoundedCornerShape(T.radius)).padding(T.pad),color=T.text,fontSize=T.body)
             if(controls||recentHud){
                 Row(Modifier.fillMaxWidth().padding(horizontal=T.safe,vertical=T.top),horizontalArrangement=Arrangement.SpaceBetween){
                     Text(playing?.name.orEmpty(),Modifier.background(T.hud,RoundedCornerShape(T.radius)).padding(T.small),color=T.text,fontSize=T.description,maxLines=1,overflow=TextOverflow.Ellipsis)

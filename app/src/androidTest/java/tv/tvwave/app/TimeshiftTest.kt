@@ -452,11 +452,15 @@ class TimeshiftTest {
             assertFalse(prop<Boolean>("timeshiftDelayed"))
             val ring=field<Timeshift>("timeshift");val firstEnd=ring.window.end
             call("pausePlayback");val paused=position()
-            await("Pause uses the recorded source"){source()==ring.uri.toString()}
+            assertEquals("Pause holds the live decoder on its current frame",channel.url,source())
+            assertEquals("paused",prop<String>("playback"))
             await("Capture continues while paused",12000){ring.window.end>=firstEnd+6000}
+            assertEquals(channel.url,source())
+            assertFalse("A held frame needs no connection overlay",device.hasObject(By.res("playback-status")))
             assertTrue(kotlin.math.abs(position()-paused)<500)
             await("Pause opens a recorded interval ahead"){hasForward()}
             call("hudAction","player-forward")
+            await("Seeking from pause opens the local recording"){source()==ring.uri.toString()}
             assertTrue("Seek advances within the recorded interval",position()>paused)
             call("tune",channel,true)
             await("Programme metadata remains visible"){device.hasObject(By.res("player-programme-title").textContains("Передача"))}

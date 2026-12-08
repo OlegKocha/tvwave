@@ -520,6 +520,7 @@
     "reminder_one_hour": "1 hour before",
     "reminder_minutes_before": "{p1} minutes before",
     "timeshift": "Timeshift",
+    "opening_timeshift": "Opening Timeshift recording…",
     "timeshift_limit": "Buffer size",
     "timeshift_mb": "{p1} MB",
     "timeshift_gb": "{p1} GB",

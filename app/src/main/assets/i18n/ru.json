@@ -520,6 +520,7 @@
     "reminder_one_hour": "За 1 час",
     "reminder_minutes_before": "За {p1} минут",
     "timeshift": "Timeshift",
+    "opening_timeshift": "Открываем запись Timeshift…",
     "timeshift_limit": "Объём буфера",
     "timeshift_mb": "{p1} МБ",
     "timeshift_gb": "{p1} ГБ",
