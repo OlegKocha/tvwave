@@ -11,7 +11,7 @@ import java.util.UUID
 
 class UserError(message: String) : Exception(message)
 data class Channel(val id: String, val name: String, val group: String, val url: String, val epgId:String="", val epgName:String="", val archiveDays:Int=0)
-data class Playlist(val id: String, val name: String, val source: String, val raw: String, val channels: List<Channel>)
+data class Playlist(val id: String, val name: String, val source: String, val raw: String, val channels: List<Channel>, val stableIds: Map<Int,String> = emptyMap())
 data class EpgSource(val id:String,val name:String,val url:String)
 data class EpgBinding(val source:String,val channel:String)
 fun legacyEpgSource(url:String)=EpgSource(UUID.nameUUIDFromBytes(url.toByteArray()).toString(),URI(url).host?:tr("programme_guide"),url)
@@ -106,10 +106,40 @@ object M3u {
         return channels
     }
 }
+internal fun AppState.checkReferences() {
+    val valid = channels.mapTo(HashSet()) { it.id }
+    val sourceIds = sources.mapTo(HashSet()) { it.id }
+    require(valid.size == channels.size && valid.containsAll(favourites) && valid.containsAll(history))
+    require(last.isEmpty() || last in valid)
+    require(epgBindings.all { (key,binding) -> key in valid && binding.source in sourceIds })
+    require(valid.containsAll(epgOffsets.keys))
+    require(playlistEpgSources.all { (key,source) -> playlists.any { it.id == key } && source in sourceIds })
+}
+
 object StateCodec {
+    private val suffix = Regex("[0-9a-f]{64}")
+    private fun decodePlaylist(p:JSONObject,id:String,name:String,source:String,raw:String):Playlist {
+        val parsed = M3u.parse(raw,id,source)
+        if (!p.has("stableIds")) return Playlist(id,name,source,raw,parsed)
+        val overrides = p.getJSONObject("stableIds")
+        val ids = mutableMapOf<Int,String>()
+        overrides.keys().forEach { key ->
+            val index = key.toInt()
+            val hash = overrides.getString(key)
+            require(index in parsed.indices && index.toString()==key && suffix.matches(hash))
+            ids[index] = "$id:$hash"
+        }
+        val channels = parsed.mapIndexed { i,c -> ids[i]?.let { c.copy(id=it) } ?: c }
+        require(channels.map { it.id }.toSet().size == channels.size)
+        return Playlist(id,name,source,raw,channels,ids)
+    }
     fun encode(s: AppState): ByteArray {
-        val root = JSONObject().put("format", "tvwave-state").put("version", 1).put("createdAt", System.currentTimeMillis()).put("minimumReaderVersion",if(s.playlistEpgSources.isNotEmpty()||s.epgOffsets.isNotEmpty())4 else if(s.sources.isEmpty()&&s.epgBindings.isEmpty())1 else 3).put("appVersion",BuildConfig.VERSION_NAME).put("featureSet",JSONArray(listOf("m3u","settings","favourites","history","epg")))
-        root.put("playlists", JSONArray(s.playlists.map { p -> JSONObject().put("id",p.id).put("name",p.name).put("source",p.source).put("raw",p.raw) }))
+        val root = JSONObject().put("format", "tvwave-state").put("version", 1).put("createdAt", System.currentTimeMillis()).put("minimumReaderVersion",if(s.playlists.any { it.stableIds.isNotEmpty() })5 else if(s.playlistEpgSources.isNotEmpty()||s.epgOffsets.isNotEmpty())4 else if(s.sources.isEmpty()&&s.epgBindings.isEmpty())1 else 3).put("appVersion",BuildConfig.VERSION_NAME).put("featureSet",JSONArray(listOf("m3u","settings","favourites","history","epg")))
+        root.put("playlists", JSONArray(s.playlists.map { p -> JSONObject().put("id",p.id).put("name",p.name).put("source",p.source).put("raw",p.raw).apply {
+            if(p.stableIds.isNotEmpty()) put("stableIds",JSONObject().apply {
+                p.stableIds.forEach { (index,id) -> put(index.toString(),id.substringAfter(':')) }
+            })
+        } }))
         root.put("favourites", JSONArray(s.favourites.toList())).put("history", JSONArray(s.history)).put("last",s.last)
         root.put("reminderMinutes",JSONArray(s.reminderMinutes.sorted()))
         root.put("timeshiftEnabled",s.timeshiftEnabled).put("timeshiftMb",s.timeshiftMb)
@@ -121,11 +151,14 @@ object StateCodec {
         root.put("playlistEpgSources",JSONObject(s.playlistEpgSources)).put("epgOffsets",JSONObject(s.epgOffsets))
         return root.toString().toByteArray().also { if (it.size > SourceIO.MAX_STATE) throw UserError(tr("total_data_exceeds_48_mb")) }
     }
-    fun decode(bytes: ByteArray): AppState {
+    fun decode(bytes: ByteArray): AppState = decode(bytes, false)
+    // Only the authenticated on-device snapshot can contain stale channel references.
+    internal fun decodeLocal(bytes: ByteArray): AppState = decode(bytes, true)
+    private fun decode(bytes: ByteArray, repair: Boolean): AppState {
         try {
             require(bytes.size <= SourceIO.MAX_STATE)
             val j = JSONObject(SourceIO.text(bytes)); require(j.getString("format") in setOf("tvwave-state",LegacyBackup.STATE_FORMAT) && j.getInt("version") == 1)
-            require(j.getInt("minimumReaderVersion") <= 4 && j.getLong("createdAt") > 0)
+            require(j.getInt("minimumReaderVersion") <= 5 && j.getLong("createdAt") > 0)
             val array = j.getJSONArray("playlists"); require(array.length() <= 15)
             val ids = mutableSetOf<String>()
             val playlists = (0 until array.length()).map { i ->
@@ -134,14 +167,14 @@ object StateCodec {
                 val name = p.getString("name"); require(name.isNotBlank() && name.length <= 120)
                 val source = p.getString("source"); if (source.isNotEmpty()) SourceIO.url(source)
                 val raw = p.getString("raw")
-                Playlist(id, name, source, raw, M3u.parse(raw, id, source))
+                decodePlaylist(p,id,name,source,raw)
             }
             val all = playlists.flatMap { it.channels }.map { it.id }.toSet(); require(all.size <= 50000)
             fun refs(key: String, max: Int): List<String> {
                 val a = j.getJSONArray(key); require(a.length() <= max)
-                return (0 until a.length()).map { a.getString(it).also { id -> require(id in all) } }.also { require(it.distinct().size == it.size) }
+                return (0 until a.length()).map { a.getString(it).also { id -> require(repair || id in all) } }.also { require(it.distinct().size == it.size) }.filter { it in all }
             }
-            val last = j.getString("last"); require(last.isEmpty() || last in all)
+            val last = j.getString("last").also { require(repair || it.isEmpty() || it in all) }.takeIf { it in all }.orEmpty()
             val uiLanguage=j.optString("uiLanguage",""); require(uiLanguage.isEmpty()||uiLanguage.matches(Regex("[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*")))
             val language = j.getString("audioLanguage"); require(language in listOf("ru","en",""))
             for (key in listOf("large","resume","subtitles")) require(j.get(key) is Boolean)
@@ -157,8 +190,8 @@ object StateCodec {
             }else if(oldUrl.isNotEmpty())listOf(legacyEpgSource(oldUrl))else emptyList()
             val sourceIds=sources.map{it.id}.toSet();val bindings=mutableMapOf<String,EpgBinding>()
             j.optJSONObject("epgBindings")?.let{obj->require(obj.length()<=50000);obj.keys().forEach{id->
-                require(id in all);val b=obj.getJSONObject(id);val source=b.getString("source");val channel=b.getString("channel")
-                require(source in sourceIds&&channel.isNotBlank()&&channel.length<=256);bindings[id]=EpgBinding(source,channel)
+                require(repair || id in all);val b=obj.getJSONObject(id);val source=b.getString("source");val channel=b.getString("channel")
+                require(source in sourceIds&&channel.isNotBlank()&&channel.length<=256);if(id in all)bindings[id]=EpgBinding(source,channel)
             }}
             val playlistSources=mutableMapOf<String,String>()
             j.optJSONObject("playlistEpgSources")?.let{obj->require(obj.length()<=15);obj.keys().forEach{id->
@@ -166,8 +199,8 @@ object StateCodec {
             }}
             val offsets=mutableMapOf<String,Int>()
             j.optJSONObject("epgOffsets")?.let{obj->require(obj.length()<=50000);obj.keys().forEach{id->
-                require(id in all&&obj.get(id) is Number);val minutes=obj.getInt(id)
-                require(obj.getDouble(id)==minutes.toDouble()&&minutes in -720..720&&minutes%30==0);offsets[id]=minutes
+                require((repair || id in all)&&obj.get(id) is Number);val minutes=obj.getInt(id)
+                require(obj.getDouble(id)==minutes.toDouble()&&minutes in -720..720&&minutes%30==0);if(id in all)offsets[id]=minutes
             }}
             val reminderMinutes=if(j.has("reminderMinutes")){
                 val a=j.getJSONArray("reminderMinutes");require(a.length()<=reminderMinuteOptions.size)

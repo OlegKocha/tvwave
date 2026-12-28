@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Only the new programme-navigation flows; never runs the regression suite."""
 from pathlib import Path
+from maestro_checks import emulator
 from datetime import datetime,timedelta,timezone
 import subprocess,argparse,json,re,time
-p=argparse.ArgumentParser();p.add_argument('--device',default='emulator-5556');p.add_argument('--output',required=True);p.add_argument('--flow',choices=['all','time-navigation','browser','details','hud'],default='all');p.add_argument('--font',type=int,choices=[60,100,130],help='Run only an existing case at this font size');args=p.parse_args()
+p=argparse.ArgumentParser();p.add_argument('--device',default=None);p.add_argument('--output',required=True);p.add_argument('--flow',choices=['all','time-navigation','browser','details','hud'],default='all');p.add_argument('--font',type=int,choices=[60,100,130],help='Run only an existing case at this font size');args=p.parse_args()
+args.device = emulator(args.device)
 if not re.fullmatch(r'emulator-\d+',args.device):p.error('Only an explicit emulator serial is allowed')
 project=Path(__file__).resolve().parents[1];root=project.parents[2];out=Path(args.output).resolve();out.mkdir(parents=True,exist_ok=True)
 adb=[str(root/'work/android-tools/sdk/platform-tools/adb'),'-s',args.device];results=[]
@@ -29,4 +31,4 @@ for flow,font in cases:
  cmd=['python3',str(root/'work/qa-emulator/maestro.py'),'test','--device',args.device,'--format','JUNIT','--output',str(out/(name+'.xml')),'--test-output-dir',str(out/name),'-e',f'FUTURE_STEPS={future}','-e',f'EARLY_STEPS={future-19}',str(project/'e2e/maestro/programmes'/(flow+'.yaml'))]
  r=subprocess.run(cmd,capture_output=True,text=True,timeout=300,cwd=project);(out/(name+'.log')).write_text(r.stdout+r.stderr)
  results.append({'flow':flow,'font':font,'passed':r.returncode==0,'future_steps':future});(out/'results.json').write_text(json.dumps(results,indent=2));print(name,'PASS' if r.returncode==0 else 'FAIL',flush=True)
-raise SystemExit(0 if all(r['passed'] for r in results) else 1)
+raise SystemExit(0 if results and all(r['passed'] for r in results) else 1)

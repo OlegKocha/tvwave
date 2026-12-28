@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Maestro UI + real loopback HTTP; never touches the physical TV/provider."""
 from pathlib import Path
+from maestro_checks import emulator
 import argparse,subprocess,json,urllib.request,urllib.error,urllib.parse,time
 p=argparse.ArgumentParser();p.add_argument('--output',required=True);p.add_argument('--flow',choices=['all','recovery','phone'],default='all');a=p.parse_args()
 project=Path(__file__).resolve().parents[1];root=project.parents[2];out=Path(a.output).resolve();out.mkdir(parents=True,exist_ok=True)
-adb=[str(root/'work/android-tools/sdk/platform-tools/adb'),'-s','emulator-5556'];results=[]
+device = emulator()
+adb=[str(root/'work/android-tools/sdk/platform-tools/adb'),'-s',device];results=[]
 def shell(*args):return subprocess.run(adb+list(args),capture_output=True,check=True)
 # Isolate player retries from the separate HLS timeshift capability probe.
 def seed(media='http://10.0.2.2:8765/video.mp4'):
@@ -14,7 +16,7 @@ def seed(media='http://10.0.2.2:8765/video.mp4'):
 
 def flow(name,label=None):
  label=label or name
- cmd=['python3',str(root/'work/qa-emulator/maestro.py'),'test','--device','emulator-5556','--format','JUNIT','--output',str(out/(label+'.xml')),'--test-output-dir',str(out/label),str(project/'e2e/maestro/network'/(name+'.yaml'))]
+ cmd=['python3',str(root/'work/qa-emulator/maestro.py'),'test','--device',device,'--format','JUNIT','--output',str(out/(label+'.xml')),'--test-output-dir',str(out/label),str(project/'e2e/maestro/network'/(name+'.yaml'))]
  r=subprocess.run(cmd,capture_output=True,timeout=370 if name == 'phone-expired' else 180);(out/(label+'.log')).write_bytes(r.stdout+r.stderr)
  results.append({'case':label,'passed':r.returncode==0});(out/'results.json').write_text(json.dumps(results,indent=2));print(label,r.returncode,flush=True)
  if r.returncode:raise RuntimeError('Maestro failed: '+label)

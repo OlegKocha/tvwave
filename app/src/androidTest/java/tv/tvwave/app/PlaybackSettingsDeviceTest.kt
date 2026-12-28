@@ -70,12 +70,19 @@ class PlaybackSettingsDeviceTest {
             device.pressDPadCenter()
             waitFor("Recording stopped and the file is closed"){logger.status.value.phase==PlaybackLog.Phase.OFF}
             val text=contents()
+            assertTrue("Unexpected trailing bytes", Regex("end reason=stop omitted=[0-9]+\\z").containsMatchIn(text))
+            assertFalse(text.contains('\u0000'))
             assertTrue(text.contains("end reason=stop"));assertTrue(text.contains("screenHz="));assertTrue(text.contains("timeshift=false"))
+            for (field in listOf("appCpuPctOfCore", "ramAvailKiB", "heapUsedKiB", "playerAgeMs",
+                "playingForMs", "decoderReuses", "avSamples", "avEstimateMs")) {
+                assertTrue("Missing $field", text.contains("$field="))
+            }
             assertFalse(text.contains(marker));assertFalse(text.contains("://"))
             logger.event("ignored-after-stop");assertEquals(text,contents())
             if(android.os.Build.VERSION.SDK_INT>=29){
-                ctx.contentResolver.query(doc.uri,arrayOf("relative_path","is_pending"),null,null,null)!!.use { rows ->
+                ctx.contentResolver.query(doc.uri,arrayOf("relative_path","is_pending",android.provider.OpenableColumns.SIZE),null,null,null)!!.use { rows ->
                     assertTrue(rows.moveToFirst());assertEquals("Download/TVWave/",rows.getString(0));assertEquals(0,rows.getInt(1))
+                    assertEquals(text.toByteArray().size.toLong(),rows.getLong(2))
                 }
                 assertFalse(ScopedDocuments.backups(ctx.contentResolver).any{it.uri==doc.uri})
             }

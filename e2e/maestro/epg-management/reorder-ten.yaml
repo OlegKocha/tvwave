@@ -23,3 +23,8 @@ appId: tv.tvwave.app.debug
 - takeScreenshot: ten-sources-moved
 - pressKey: Remote Dpad Center
 - pressKey: back
+# Back commits asynchronously. Only the previous screen confirms the save
+# finished before the runner force-stops the process and reads the database.
+- extendedWaitUntil:
+    visible: 'Источник EPG'
+    timeout: 20000

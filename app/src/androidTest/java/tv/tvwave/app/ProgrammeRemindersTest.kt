@@ -239,7 +239,10 @@ class ProgrammeRemindersTest {
             hold();visible("reminder-confirm")
             assertTrue("Releasing the opening hold must not save a reminder",storeEmpty())
             key(KeyEvent.KEYCODE_BACK);visible("reminder-confirm",false)
-            // Restore list focus before short OK.
+            // Dismissing the dialog and restoring Compose focus happen in separate frames.
+            waitFor("Search results regain focus after cancel") {
+                device.findObject(By.res("search-results"))?.isFocused == true
+            }
             key(KeyEvent.KEYCODE_DPAD_CENTER)
             visible("programme-details")
             hold();visible("reminder-confirm")

@@ -1,11 +1,13 @@
 package tv.tvwave.app
 
 import android.app.Activity
+import android.hardware.display.DisplayManager
 import android.media.MediaFormat
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.video.VideoFrameMetadataListener
@@ -13,10 +15,28 @@ import kotlin.math.abs
 
 /** Amlogic IPTV frequently omits frameRate in Format. Measure PTS, not network arrival timing.
  * Request only a same-resolution HDMI mode for this playback window; never change OS settings. */
-class PlaybackDisplayMode(private val activity:Activity,private val player:ExoPlayer):VideoFrameMetadataListener {
-    private val supported=Build.HARDWARE.contains("amlogic",ignoreCase=true)
+internal class PlaybackDisplayMode(
+    private val activity: Activity,
+    private val player: ExoPlayer,
+    private val supported: Boolean = Build.HARDWARE.contains("amlogic", ignoreCase = true),
+    private val diagnostic: (String) -> Unit = {},
+    val avSync: AvSyncMonitor = AvSyncMonitor()
+):VideoFrameMetadataListener {
     private val main=Handler(Looper.getMainLooper())
     private var foreground=false
+    private var fullscreen=false
+    val presentation get() = if (fullscreen) "fullscreen" else "preview"
+    private var displayManager: DisplayManager? = null
+    private val listener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(id: Int) {}
+        override fun onDisplayRemoved(id: Int) {}
+        override fun onDisplayChanged(id: Int) {
+            @Suppress("DEPRECATION")
+            if (id != activity.windowManager.defaultDisplay.displayId) return
+            val mode = displayManager?.getDisplay(id)?.mode ?: return
+            diagnostic("displayChanged view=$presentation mode=${mode.modeId} screen=${mode.physicalWidth}x${mode.physicalHeight} screenHz=${mode.refreshRate}")
+        }
+    }
     private var requested=false
     var requestedHz: Float? = null
         private set
@@ -43,11 +63,20 @@ class PlaybackDisplayMode(private val activity:Activity,private val player:ExoPl
     private var maxPtsUs=0L
     private var maxReleaseNs=0L
     fun traceFrames(enabled:Boolean){
-        if(tracing==enabled)return
+        if(released || tracing==enabled)return
         tracing=enabled;resetFrameTrace()
+        avSync.configure(enabled && player.isPlaying, player.playbackParameters.speed)
+        if (enabled) {
+            displayManager = activity.getSystemService(DisplayManager::class.java)
+            displayManager?.registerDisplayListener(listener, main)
+        } else {
+            displayManager?.unregisterDisplayListener(listener)
+            displayManager = null
+        }
         if(!supported){if(enabled)player.setVideoFrameMetadataListener(this) else player.clearVideoFrameMetadataListener(this)}
     }
     @Synchronized fun resetFrameTrace(){
+        avSync.reset()
         lastPts=Long.MIN_VALUE;lastRelease=Long.MIN_VALUE
         measuredFps="unknown"
         samples=0;ptsGaps=0;releaseGaps=0;cadenceUs=0;cadenceIntervals=0;maxPtsUs=0;maxReleaseNs=0
@@ -70,9 +99,19 @@ class PlaybackDisplayMode(private val activity:Activity,private val player:ExoPl
         samples=0;ptsGaps=0;releaseGaps=0;cadenceUs=0;cadenceIntervals=0;maxPtsUs=0;maxReleaseNs=0
         return result
     }
-    init{if(supported)player.setVideoFrameMetadataListener(this)}
+    init {
+        if (supported) {
+            // Amlogic already uses the PTS-based controller below. A second, independent
+            // Surface frame-rate hint can change HDMI output even for a small preview.
+            player.setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF)
+            player.setVideoFrameMetadataListener(this)
+        }
+    }
     override fun onVideoFrameAboutToBeRendered(pts:Long,releaseTimeNs:Long,format:Format,mediaFormat:MediaFormat?){
-        if(tracing)trace(pts,releaseTimeNs)
+        if(tracing){
+            avSync.video(pts,releaseTimeNs,System.nanoTime())
+            trace(pts,releaseTimeNs)
+        }
         if(!supported)return
         val currentGeneration=generation
         if(frameGeneration!=currentGeneration){frameGeneration=currentGeneration;previous=Long.MIN_VALUE;intervals.clear();stable=0;reported=0.0}
@@ -89,10 +128,18 @@ class PlaybackDisplayMode(private val activity:Activity,private val player:ExoPl
     }
     fun channelChanged(){generation++;rate=0.0}
     fun setForeground(value:Boolean){foreground=value;apply()}
+    fun setFullscreen(value: Boolean) {
+        if (released || fullscreen == value) return
+        fullscreen = value
+        if (tracing) diagnostic("view=$presentation")
+        apply()
+    }
     private fun apply(){
         if(!supported||released)return
         if(!foreground){restore();return}
-        if(rate==0.0)return
+        // Keep the current mode on Back. Restoring it here can itself blank the guide.
+        // The last measured rate is still available on the second OK.
+        if(!fullscreen || rate==0.0)return
         @Suppress("DEPRECATION") val display=activity.windowManager.defaultDisplay
         val current=display.mode
         // 25 fps / 50 fields per second should use 50 Hz; 30/60 should use 60 Hz.
@@ -104,11 +151,12 @@ class PlaybackDisplayMode(private val activity:Activity,private val player:ExoPl
         if(!requested){originalMode=attrs.preferredDisplayModeId;requested=true}
         requestedHz=mode.refreshRate
         attrs.preferredDisplayModeId=mode.modeId;activity.window.attributes=attrs
+        if (tracing) diagnostic("displayRequest view=$presentation mode=${mode.modeId} requestedHz=${mode.refreshRate} measuredFps=$rate")
         Log.i("TVWavePlayback","display requestedHz=${mode.refreshRate} measuredFps=$rate mode=${mode.modeId}")
     }
     private fun restore(){
         requestedHz=null
         if(requested){val attrs=activity.window.attributes;attrs.preferredDisplayModeId=originalMode;activity.window.attributes=attrs;requested=false}
     }
-    fun release(){restore();released=true;main.removeCallbacksAndMessages(null)}
+    fun release(){traceFrames(false);restore();released=true;main.removeCallbacksAndMessages(null)}
 }

@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 from pathlib import Path
+from maestro_checks import emulator
 from scoped_documents import stage_document
 import re
 import subprocess
@@ -11,6 +12,7 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--device', required=True)
 parser.add_argument('--output', type=Path, required=True)
 args = parser.parse_args()
+args.device = emulator(args.device)
 if not re.fullmatch(r'emulator-\d+', args.device):
     parser.error('Specify the serial of a disposable Android TV emulator.')
 

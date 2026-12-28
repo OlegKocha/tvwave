@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Maestro playlist refresh regression. Isolated debug app and local HTTP fixtures only.
 
-Requires debug + androidTest APKs installed on emulator-5556. Does not use IPTV credentials.
+Requires debug + androidTest APKs installed on the selected emulator. Does not use IPTV credentials.
 Covers manual/retry, HTTP/invalid-content failures, file exclusion, EPG single/all/automatic.
 """
 from pathlib import Path
+from maestro_checks import emulator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime, timedelta, timezone
 import argparse
@@ -20,7 +21,8 @@ project = Path(__file__).resolve().parents[1]
 root = project.parents[2]
 out = Path(args.output).resolve()
 out.mkdir(parents=True, exist_ok=True)
-adb = [str(root / 'work/android-tools/sdk/platform-tools/adb'), '-s', 'emulator-5556']
+device = emulator()
+adb = [str(root / 'work/android-tools/sdk/platform-tools/adb'), '-s', device]
 requests = []
 results = []
 mode = 'success'
@@ -70,7 +72,7 @@ def native(method):
     assert b'OK (1 test)' in result.stdout, result.stdout.decode()
 
 def flow(name, status=None):
-    cmd = ['python3', str(root / 'work/qa-emulator/maestro.py'), 'test', '--device', 'emulator-5556',
+    cmd = ['python3', str(root / 'work/qa-emulator/maestro.py'), 'test', '--device', device,
            '--format', 'JUNIT', '--output', str(out / (case + '.xml')), '--test-output-dir', str(out / case)]
     if status:
         cmd += ['-e', 'EXPECTED_STATUS=' + status]

@@ -81,12 +81,13 @@ class Repository(context: Context) : SQLiteOpenHelper(context,"tvwave.db",null,1
     @Synchronized fun load(): AppState {
         val db=writableDatabase
         val pending=db.rawQuery("SELECT 1 FROM epg_storage_policy WHERE id=2",null).use { it.moveToFirst() }
-        if(!pending)return readState()
+        if(!pending)return readState().also { rememberMapping(db,it) }
         db.beginTransaction()
         try {
             val state=readState()
             if(db.delete("epg_storage_policy","id=2",null)>0)EpgCache.rebind(db,state)
             db.setTransactionSuccessful()
+            rememberMapping(db,state)
             return state
         } finally { db.endTransaction() }
     }
@@ -103,7 +104,7 @@ class Repository(context: Context) : SQLiteOpenHelper(context,"tvwave.db",null,1
             val bytes = output.toByteArray()
             try {
                 val plain=decrypt(bytes)
-                val state=try{StateCodec.decode(plain)}finally{plain.fill(0)}
+                val state=try{StateCodec.decodeLocal(plain)}finally{plain.fill(0)}
                 // v6 snapshots carry history inline; absence of the new row keeps it.
                 return readableDatabase.rawQuery("SELECT payload FROM viewing_state WHERE id=1",null).use { viewing->
                     if(!viewing.moveToFirst())state else {
@@ -113,9 +114,9 @@ class Repository(context: Context) : SQLiteOpenHelper(context,"tvwave.db",null,1
                         val ids=state.channels.map{it.id}.toSet();val array=json.getJSONArray("history")
                         require(array.length()<=30)
                         val history=(0 until array.length()).map{array.getString(it)}
-                        require(history.distinct().size==history.size&&history.all{it in ids})
-                        val last=json.getString("last");require(last.isEmpty()||last in ids)
-                        state.copy(last=last,history=history)
+                        require(history.distinct().size==history.size)
+                        val last=json.getString("last").takeIf{it in ids}.orEmpty()
+                        state.copy(last=last,history=history.filter{it in ids})
                     }
                 }
             } catch (e: Exception) {
@@ -124,12 +125,26 @@ class Repository(context: Context) : SQLiteOpenHelper(context,"tvwave.db",null,1
             }
         }
     }
-    private var mappingSignature:Int?=null
+    // Shared stateLock serializes callers. Another Repository can replace the snapshot
+    // between load and save, so also check the encrypted snapshot's nonce in the transaction.
+    private var mappingInputs:List<Any>?=null
+    private var snapshotNonce:ByteArray?=null
+    private fun mapping(state:AppState) = listOf<Any>(state.sources,state.epgBindings,state.playlists,state.playlistEpgSources)
+    private fun nonce(db:SQLiteDatabase) = db.rawQuery("SELECT substr(payload,1,12) FROM state WHERE id=0",null).use {
+        if (it.moveToFirst()) it.getBlob(0) else null
+    }
+    private fun rememberMapping(db:SQLiteDatabase,state:AppState) {
+        mappingInputs=mapping(state)
+        snapshotNonce=nonce(db)
+    }
     @Synchronized fun save(state: AppState, resetCache:Boolean=false) {
+        state.checkReferences()
         val encrypted=encrypt(StateCodec.encode(state.copy(epgBackup="",last="",history=emptyList())))
-        val signature=listOf(state.sources,state.epgBindings,state.playlists,state.playlistEpgSources).hashCode()
+        val inputs=mapping(state)
+        val rebuild:Boolean
         val db = writableDatabase; db.beginTransaction()
         try {
+            rebuild=resetCache || mappingInputs!=inputs || snapshotNonce==null || !snapshotNonce.contentEquals(nonce(db))
             db.delete("state",null,null)
             var offset=0;var index=0
             while(offset<encrypted.size) {
@@ -139,11 +154,12 @@ class Repository(context: Context) : SQLiteOpenHelper(context,"tvwave.db",null,1
                 offset=end
             }
             writeViewing(db,state.last,state.history)
-            if(resetCache||mappingSignature!=signature)EpgCache.reconcile(db,state,resetCache)
+            if(rebuild)EpgCache.reconcile(db,state,resetCache)
             db.setTransactionSuccessful()
         }
         finally { db.endTransaction() }
-        if(resetCache||mappingSignature!=signature)schedules.clear()
-        mappingSignature=signature
+        if(rebuild)schedules.clear()
+        mappingInputs=inputs
+        snapshotNonce=encrypted.copyOf(12)
     }
 }

@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Run D-pad tests on a named emulator only. Refuses physical device serials."""
 from pathlib import Path
+from maestro_checks import emulator
 import argparse,subprocess,time,json,re
-p=argparse.ArgumentParser();p.add_argument('--device',default='emulator-5556');p.add_argument('--mode',choices=['native','maestro','all'],default='all');p.add_argument('--cycles',type=int,default=3);p.add_argument('--output',required=True);p.add_argument('--flow',action='append',help='Run only selected Maestro flows');args=p.parse_args()
+flows=[('epg-roundtrip',10),('epg-interval',1),('epg-edit-cancel',1),('backup-export',1),('import-playlist',1),('import-playlist-direct',1),('player',1),('recent-channels',1),('appearance',1),('search',1),('reminder-settings',1)]
+p=argparse.ArgumentParser();p.add_argument('--device',default=None);p.add_argument('--mode',choices=['native','maestro','all'],default='all');p.add_argument('--cycles',type=int,default=3);p.add_argument('--output',required=True);p.add_argument('--flow',choices=[name for name,_ in flows],action='append',help='Run only selected Maestro flows');args=p.parse_args()
+args.device = emulator(args.device)
 if not re.fullmatch(r'emulator-\d+',args.device):p.error('Only explicit emulator serials are permitted')
 project=Path(__file__).resolve().parents[1];workspace=project.parents[2];out=Path(args.output).resolve();out.mkdir(parents=True,exist_ok=True)
 adb=[str(workspace/'work/android-tools/sdk/platform-tools/adb'),'-s',args.device];results=[]
@@ -30,7 +33,7 @@ if args.mode in ['native','all']:
   for f in files:run(adb+['pull','/sdcard/Android/data/tv.tvwave.app.debug/files/'+f,str(out/f)])
   (out/'results.json').write_text(json.dumps(results,indent=2))
 if args.mode in ['maestro','all']:
- for flow,count in [('epg-roundtrip',10),('epg-interval',1),('epg-edit-cancel',1),('backup-export',1),('import-playlist',1),('import-playlist-direct',1),('player',1),('recent-channels',1),('appearance',1),('search',1),('reminder-settings',1)]:
+ for flow,count in flows:
   if args.flow and flow not in args.flow:continue
   ok,_=instrument('seedForMaestro',count,name='seed-'+flow)
   if not ok:raise RuntimeError('Fixture setup failed')
@@ -38,4 +41,4 @@ if args.mode in ['maestro','all']:
   r,t=run(cmd,flow+'.log',1800);ok=r.returncode==0
   results.append(dict(case='maestro-'+flow,passed=ok,seconds=t));print(flow,'PASS' if ok else 'FAIL',t,flush=True)
   (out/'results.json').write_text(json.dumps(results,indent=2))
-raise SystemExit(0 if all(r['passed'] for r in results) else 1)
+raise SystemExit(0 if results and all(r['passed'] for r in results) else 1)

@@ -1,14 +1,16 @@
 package tv.tvwave.app
 
-import android.content.Intent
 import android.os.SystemClock
 import android.view.KeyEvent
+import android.view.View
+import android.view.ViewGroup
+import androidx.compose.ui.platform.ViewRootForTest
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getAllSemanticsNodes
+import androidx.compose.ui.semantics.getOrNull
+import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
-import androidx.test.uiautomator.By
-import androidx.test.uiautomator.Configurator
-import androidx.test.uiautomator.UiDevice
-import androidx.test.uiautomator.Until
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -16,71 +18,115 @@ import org.junit.runner.RunWith
 /** Real HUD deadline, without Maestro's per-command idle wait or a timer override. */
 @RunWith(AndroidJUnit4::class)
 class HudNavigationTest {
+    private val instrumentation = InstrumentationRegistry.getInstrumentation()
+    private val font = InstrumentationRegistry.getArguments().getString("font", "100").toInt()
+
+    private fun View.composeRoot(): ViewRootForTest? {
+        if (this is ViewRootForTest) return this
+        if (this is ViewGroup) {
+            for (i in 0 until childCount) getChildAt(i).composeRoot()?.let { return it }
+        }
+        return null
+    }
+
+    // One accessibility traversal can outlast the entire HUD on a busy TV emulator.
+    // Read the rendered Compose controls together, without inspecting Activity state.
+    private data class Frame(
+        val tags: Set<String>,
+        val focus: String?,
+        val labels: List<String>,
+        val preview: Boolean,
+        val time: Long
+    )
+
+    private lateinit var decor: View
+
+    private fun frame(): Frame {
+        lateinit var result: Frame
+        instrumentation.runOnMainSync {
+            val root = checkNotNull(decor.composeRoot())
+            val nodes = root.semanticsOwner.getAllSemanticsNodes(mergingEnabled = false)
+                .filter { !it.boundsInWindow.isEmpty }
+            val focused = nodes.firstOrNull { it.config.getOrNull(SemanticsProperties.Focused) == true }
+            result = Frame(
+                nodes.mapNotNull { it.config.getOrNull(SemanticsProperties.TestTag) }.toSet(),
+                focused?.config?.getOrNull(SemanticsProperties.TestTag),
+                focused?.config?.getOrNull(SemanticsProperties.ContentDescription).orEmpty(),
+                nodes.any { node -> node.config.getOrNull(SemanticsProperties.Text)
+                    ?.any { it.text == "Смотрим · Тестовый канал 1" } == true },
+                SystemClock.uptimeMillis()
+            )
+        }
+        return result
+    }
+
+    private fun await(label: String, timeout: Long = 3000, matches: (Frame) -> Boolean): Frame {
+        val deadline = SystemClock.uptimeMillis() + timeout
+        while (true) {
+            val current = frame()
+            if (matches(current)) return current
+            if (current.time >= deadline) fail("$label at $font%: $current")
+            SystemClock.sleep(30)
+        }
+    }
+
+    private fun key(code: Int) = instrumentation.sendKeyDownUpSync(code)
+
+    private fun focus(id: String, description: String? = null, timeout: Long = 3000): Frame =
+        await("Expected focus $id ${description.orEmpty()}", timeout) {
+            it.focus == id && (description == null || description in it.labels)
+        }
+
     @Test fun playbackFocusAndThreeSecondHide() {
-        val instrumentation=InstrumentationRegistry.getInstrumentation()
-        val ctx=instrumentation.targetContext
-        val device=UiDevice.getInstance(instrumentation)
-        val font=InstrumentationRegistry.getArguments().getString("font","100").toInt()
-        TvFixture.seed(1,font=font,rich=true)
-        Configurator.getInstance().waitForIdleTimeout=0
-        fun key(code:Int){
-            val now=SystemClock.uptimeMillis()
-            instrumentation.uiAutomation.injectInputEvent(KeyEvent(now,now,KeyEvent.ACTION_DOWN,code,0),true)
-            instrumentation.uiAutomation.injectInputEvent(KeyEvent(now,now+1,KeyEvent.ACTION_UP,code,0),true)
-            SystemClock.sleep(80)
+        TvFixture.seed(1, font = font, rich = true)
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            scenario.onActivity { decor = it.window.decorView }
+            await("Guide", 15000) { "guide" in it.tags }
+            key(KeyEvent.KEYCODE_DPAD_DOWN)
+            key(KeyEvent.KEYCODE_DPAD_UP)
+            focus("guide")
+            key(KeyEvent.KEYCODE_DPAD_CENTER)
+            await("Channel preview", 15000) { it.preview }
+            key(KeyEvent.KEYCODE_DPAD_CENTER)
+            focus("player-pause", "Пауза", 15000)
+
+            for (id in listOf("player-subtitles", "player-favourite", "player-buffer", "player-live", "player-live")) {
+                key(KeyEvent.KEYCODE_DPAD_RIGHT)
+                focus(id)
+            }
+            for (id in listOf("player-buffer", "player-favourite", "player-subtitles", "player-pause")) {
+                key(KeyEvent.KEYCODE_DPAD_LEFT)
+                assertFalse("Browser opened early", "channel-browser" in focus(id).tags)
+            }
+            key(KeyEvent.KEYCODE_DPAD_LEFT)
+            await("Left edge opens browser") { "channel-browser" in it.tags }
+            key(KeyEvent.KEYCODE_BACK)
+            focus("player-pause")
+
+            val start = SystemClock.uptimeMillis()
+            key(KeyEvent.KEYCODE_DPAD_RIGHT)
+            focus("player-subtitles")
+            SystemClock.sleep((start + 1000 - SystemClock.uptimeMillis()).coerceAtLeast(0))
+            val visible = frame()
+            assertTrue("HUD after one second", "player-hud" in visible.tags)
+            assertEquals("Focus after one second", "player-subtitles", visible.focus)
+            val hidden = await("HUD hides after inactivity", 3500) {
+                "player-hud" !in it.tags && "player-subtitles" !in it.tags
+            }
+            val elapsed = hidden.time - start
+            android.util.Log.i("HudNavigationTest", "Scale $font%, last key to hidden HUD: $elapsed ms")
+            assertTrue("HUD hidden after $elapsed ms", elapsed in 2900L..4500L)
+
+            key(KeyEvent.KEYCODE_DPAD_CENTER)
+            focus("player-pause", "Пауза")
+            key(KeyEvent.KEYCODE_DPAD_CENTER)
+            focus("player-pause", "Смотреть")
+            key(KeyEvent.KEYCODE_BACK)
+            await("Back hides the paused HUD") { "player-hud" !in it.tags }
+            key(KeyEvent.KEYCODE_ENTER)
+            focus("player-pause", "Смотреть")
+            key(KeyEvent.KEYCODE_DPAD_CENTER)
+            focus("player-pause", "Пауза")
         }
-        fun visible(id:String,wanted:Boolean=true,timeout:Long=3000):Boolean {
-            val deadline=SystemClock.uptimeMillis()+timeout
-            do {
-                if(android.os.Build.VERSION.SDK_INT>=33)instrumentation.uiAutomation.clearCache()
-                if(device.hasObject(By.res(id))==wanted)return true
-                SystemClock.sleep(30)
-            }while(SystemClock.uptimeMillis()<deadline)
-            return false
-        }
-        fun focus(id:String, description:String?=null){
-            val button=By.res(id).focused(true)
-            if(description!=null)button.hasDescendant(By.desc(description))
-            val deadline=SystemClock.uptimeMillis()+1500
-            do {
-                if(android.os.Build.VERSION.SDK_INT>=33)instrumentation.uiAutomation.clearCache()
-                if(device.hasObject(button))return
-                SystemClock.sleep(30)
-            }while(SystemClock.uptimeMillis()<deadline)
-            fail("Expected HUD focus: $id (${description.orEmpty()}) at font $font")
-        }
-        ctx.startActivity(Intent(ctx,MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
-        assertTrue(device.wait(Until.hasObject(By.res("guide")),10000))
-        key(KeyEvent.KEYCODE_DPAD_DOWN);key(KeyEvent.KEYCODE_DPAD_UP);focus("guide")
-        key(KeyEvent.KEYCODE_DPAD_CENTER)
-        assertTrue(device.wait(Until.hasObject(By.text("Смотрим · Тестовый канал 1")),15000))
-        key(KeyEvent.KEYCODE_DPAD_CENTER);focus("player-pause")
-        key(KeyEvent.KEYCODE_DPAD_RIGHT);focus("player-subtitles")
-        key(KeyEvent.KEYCODE_DPAD_RIGHT);focus("player-favourite")
-        key(KeyEvent.KEYCODE_DPAD_RIGHT);focus("player-buffer")
-        key(KeyEvent.KEYCODE_DPAD_RIGHT);focus("player-live")
-        key(KeyEvent.KEYCODE_DPAD_RIGHT);focus("player-live")
-        key(KeyEvent.KEYCODE_DPAD_LEFT);focus("player-buffer")
-        key(KeyEvent.KEYCODE_DPAD_LEFT);focus("player-favourite")
-        key(KeyEvent.KEYCODE_DPAD_LEFT);focus("player-subtitles")
-        assertFalse(device.hasObject(By.res("channel-browser")))
-        key(KeyEvent.KEYCODE_DPAD_LEFT);focus("player-pause")
-        assertFalse(device.hasObject(By.res("channel-browser")))
-        key(KeyEvent.KEYCODE_DPAD_LEFT)
-        assertTrue("Left edge opens browser",visible("channel-browser"))
-        key(KeyEvent.KEYCODE_BACK);focus("player-pause")
-        key(KeyEvent.KEYCODE_DPAD_RIGHT);focus("player-subtitles")
-        SystemClock.sleep(1000)
-        if(android.os.Build.VERSION.SDK_INT>=33)instrumentation.uiAutomation.clearCache()
-        assertTrue("HUD still visible after 1 second",visible("player-subtitles",timeout=100))
-        assertTrue("HUD hides after inactivity",visible("player-subtitles",wanted=false,timeout=3500))
-        key(KeyEvent.KEYCODE_DPAD_CENTER);focus("player-pause","Пауза")
-        key(KeyEvent.KEYCODE_DPAD_CENTER)
-        focus("player-pause","Смотреть")
-        key(KeyEvent.KEYCODE_BACK)
-        assertTrue("Back hides the paused HUD",visible("player-pause",wanted=false))
-        key(KeyEvent.KEYCODE_ENTER);focus("player-pause","Смотреть")
-        key(KeyEvent.KEYCODE_DPAD_CENTER)
-        focus("player-pause","Пауза")
     }
 }

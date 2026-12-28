@@ -29,12 +29,16 @@ object PlaylistRefresh {
                 val body=r.body?:throw UserError(tr("playlist_refresh_failed"))
                 if(body.contentLength()>SourceIO.MAX_PLAYLIST)throw UserError(tr("playlist_refresh_failed"))
                 val raw=SourceIO.text(SourceIO.read(body.byteStream(),SourceIO.MAX_PLAYLIST))
-                playlist.copy(raw=raw,channels=M3u.parse(raw,playlist.id,playlist.source))
+                playlist.copy(raw=raw,channels=M3u.parse(raw,playlist.id,playlist.source),stableIds=emptyMap())
             }}
         } finally {call.cancel()}
     }
 
-    fun replace(old:AppState,lists:List<Playlist>):AppState {
+    fun replace(old:AppState,updated:List<Playlist>):AppState {
+        val lists = updated.map { candidate ->
+            val previous = old.playlists.firstOrNull { it.id == candidate.id }
+            if (previous == null || previous === candidate) candidate else ChannelIdentity.align(previous,candidate)
+        }
         val ids=lists.flatMap{it.channels}.map{it.id}.toSet()
         return old.copy(playlists=lists,favourites=old.favourites.intersect(ids),history=old.history.filter{it in ids},last=old.last.takeIf{it in ids}.orEmpty(),epgBindings=old.epgBindings.filterKeys{it in ids},epgOffsets=old.epgOffsets.filterKeys{it in ids},playlistEpgSources=old.playlistEpgSources.filterKeys{id->lists.any{it.id==id}})
     }

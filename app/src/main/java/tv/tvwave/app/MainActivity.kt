@@ -490,7 +490,13 @@ class MainActivity : ComponentActivity() {
         if (::player.isInitialized) return
         ensureTimeshift()
         // Keep platform decoders first; fall back to FFmpeg when a TV lacks an audio codec (e.g. MP2).
-        val renderers=DefaultRenderersFactory(this)
+        val avSync = AvSyncMonitor()
+        val renderers=object : DefaultRenderersFactory(this) {
+            override fun buildAudioSink(context: android.content.Context, enableFloatOutput: Boolean,
+                                        enableAudioOutputPlaybackParameters: Boolean): androidx.media3.exoplayer.audio.AudioSink? =
+                super.buildAudioSink(context, enableFloatOutput, enableAudioOutputPlaybackParameters)
+                    ?.let { ObservedAudioSink(it, avSync) }
+        }
             .setMediaCodecSelector { mime, secure, tunneling ->
                 MediaCodecSelector.DEFAULT.getDecoderInfos(mime, secure, tunneling).map { codec ->
                     // Goldfish advertises adaptive AVC but after a downsize it paints only
@@ -512,12 +518,12 @@ class MainActivity : ComponentActivity() {
         ).build()
         val upstream=androidx.media3.datasource.DefaultDataSource.Factory(this,OkHttpDataSource.Factory(playbackHttp).setUserAgent("TVWave/${BuildConfig.VERSION_NAME}"))
         player=ExoPlayer.Builder(this,renderers).setLoadControl(loadControl).setMediaSourceFactory(PlaybackSources(upstream,timeshift.factory(upstream), playbackLog).setLoadErrorHandlingPolicy(object:DefaultLoadErrorHandlingPolicy(0){override fun getRetryDelayMsFor(info:androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy.LoadErrorInfo)=C.TIME_UNSET})).build()
-        playbackDisplayMode=PlaybackDisplayMode(this,player)
+        playbackDisplayMode=PlaybackDisplayMode(this,player,diagnostic=playbackLog::event,avSync=avSync)
         playbackDiagnostics=PlaybackDiagnostics(player,lifecycleScope,playbackLog,playbackDisplayMode){
             @Suppress("DEPRECATION") val display=windowManager.defaultDisplay.mode
             val saved = timeshift.window
             val range = recordedRange()
-            "screenHz=${display.refreshRate} requestedHz=${playbackDisplayMode.requestedHz ?: "none"} screen=${display.physicalWidth}x${display.physicalHeight} timeshift=$timeshiftEnabled savedBytes=${saved.bytes} recordedWindowMs=${saved.end-saved.start} behindLiveMs=${range?.let { it.end-it.cursor }} archive=${archiveSession!=null}"
+            "screenHz=${display.refreshRate} requestedHz=${playbackDisplayMode.requestedHz ?: "none"} screen=${display.physicalWidth}x${display.physicalHeight} view=${playbackDisplayMode.presentation} mode=${display.modeId} timeshift=$timeshiftEnabled savedBytes=${saved.bytes} recordedWindowMs=${saved.end-saved.start} behindLiveMs=${range?.let { it.end-it.cursor }} archive=${archiveSession!=null}"
         }
         playbackDisplayMode.setForeground(lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED))
         player.setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(),true)
@@ -640,7 +646,17 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun cancelRecovery(){recoveryJob?.cancel();recoveryJob=null;stableJob?.cancel();stableJob=null;bufferingJob?.cancel();bufferingJob=null;recoveryStatus=""}
+    private fun useUpdatedStream(): Boolean {
+        if (archiveSession != null) return false
+        val current = playing ?: return false
+        val latest = data.channels.firstOrNull { it.id == current.id } ?: return false
+        if (latest.url == current.url) return false
+        tune(latest,false)
+        return true
+    }
+
     private fun recoverPlayback(error:PlaybackException?){
+        if(useUpdatedStream())return
         val item=player.currentMediaItem?.localConfiguration
         if (error?.errorCode==PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED && liveCapture!=null && item?.tag===liveCapture && liveMime==null &&
             androidx.media3.common.util.Util.inferContentTypeForUriAndMimeType(item!!.uri,item.mimeType)==C.CONTENT_TYPE_OTHER) {
@@ -670,10 +686,11 @@ class MainActivity : ComponentActivity() {
         recoveryStatus=tr("attempt_of_3", if(archiveSession!=null)tr("reconnecting_to_recording")else tr("reconnecting_to_live_tv"), recovery.attempts)
         recoveryJob=lifecycleScope.launch{
             delay(wait)
-            if(playing?.id==channel){recoveryJob=null;if(archiveSession?.remote==true)resumePlayback(resetRecovery=false)else{if(archiveSession==null)player.seekToDefaultPosition();player.prepare();player.play();updatePlayback()}}
+            if(playing?.id==channel){recoveryJob=null;if(useUpdatedStream())return@launch;if(archiveSession?.remote==true)resumePlayback(resetRecovery=false)else{if(archiveSession==null)player.seekToDefaultPosition();player.prepare();player.play();updatePlayback()}}
         }
     }
     private fun retryPlayback(){
+        if(useUpdatedStream())return
         cancelRecovery();recovery.reset();playbackError=""
         if(archiveSession?.remote==true){resumePlayback();return}
         if(archiveSession==null&&!localPlayback){playing?.let{startLive(it)};interaction++;return}
@@ -780,10 +797,28 @@ class MainActivity : ComponentActivity() {
     }
     // Called under the shared lock, also before writes: a background refresh must
     // not be overwritten by an Activity holding the previous playlist snapshot.
+    private fun applySnapshot(next: AppState) {
+        val changed = data.playlists !== next.playlists
+        data = next
+        if (!changed) return
+        recentOrder.retain(next.history)
+        if (next.channels.none { it.id == selectedChannel })
+            selectedChannel = next.channels.firstOrNull()?.id.orEmpty()
+        // The working stream can finish even if removed. Its URL describes the
+        // actual player, so only update metadata here, never the active URL.
+        playing?.let { active ->
+            next.channels.firstOrNull { it.id == active.id }?.let { playing = it.copy(url=active.url) }
+        }
+    }
+
+    private fun AppState.requireChannel(id: String) {
+        if (channels.none { it.id == id }) throw UserError(tr("the_source_has_changed_update_it_again"))
+    }
+
     private suspend fun syncRefreshedPlaylists(){
         val revision=EpgUpdateService.state.value.playlistRevision
         if(appliedPlaylistRevision==revision)return
-        data=withContext(Dispatchers.IO){repository.load().also{repository.invalidateSchedules()}}
+        applySnapshot(withContext(Dispatchers.IO){repository.load().also{repository.invalidateSchedules()}})
         appliedPlaylistRevision=revision
         if(data.channels.none{it.id==selectedChannel})selectedChannel=data.channels.firstOrNull()?.id.orEmpty()
         epgRevision++
@@ -791,7 +826,7 @@ class MainActivity : ComponentActivity() {
     private suspend fun change(resetCache:Boolean=false,transform:(AppState)->AppState) { stateLock.withLock {
         syncRefreshedPlaylists()
         val next=transform(data); applying=true
-        try{withContext(NonCancellable){withContext(Dispatchers.IO){repository.save(next,resetCache)};data=next.copy(epgBackup="");if(next.uiLanguage.isNotEmpty()&&next.uiLanguage!=L10n.language)L10n.select(next.uiLanguage)}}finally{applying=false}
+        try{withContext(NonCancellable){withContext(Dispatchers.IO){repository.save(next,resetCache)};applySnapshot(next.copy(epgBackup=""));if(next.uiLanguage.isNotEmpty()&&next.uiLanguage!=L10n.language)L10n.select(next.uiLanguage)}}finally{applying=false}
     } }
     private var fontPreview by mutableStateOf<Int?>(null)
     private var fontSaveJob:Job?=null
@@ -820,17 +855,19 @@ class MainActivity : ComponentActivity() {
         }
     }
     private fun applyTracks(){ if(!::player.isInitialized)return;player.trackSelectionParameters=player.trackSelectionParameters.buildUpon().setPreferredAudioLanguage(data.audioLanguage.ifEmpty{null}).setTrackTypeDisabled(C.TRACK_TYPE_TEXT,!data.subtitles).build() }
-    private fun tune(channel:Channel,full:Boolean=true) {
+    private fun tune(requested:Channel,full:Boolean=true) {
+        val channel=data.channels.firstOrNull { it.id == requested.id } ?: return
+        val sameStream = playing?.id==channel.id && playing?.url==channel.url
         cancelArchiveLoad()
         recentHud=false
         val wasArchive=archiveSession!=null
         if(wasArchive){archiveSession=null;seekDraft=null;archiveEnded=false;player.stop()}
         hudFocus="player-pause"
-        if(!wasArchive&&playing?.id==channel.id&&full&&screen!="player"){
+        if(!wasArchive&&sameStream&&full&&screen!="player"){
             panelStack.clear();screen="player";controls=true;interaction++;return
         }
         cancelRecovery();recovery.reset();playbackError=""
-        if(playing?.id==channel.id && player.playbackState!=Player.STATE_IDLE && player.playerError==null) {
+        if(sameStream && player.playbackState!=Player.STATE_IDLE && player.playerError==null) {
             if(full){panelStack.clear();screen="player"};controls=true;interaction++;player.play();return
         }
         if(::player.isInitialized)playbackDisplayMode.channelChanged()
@@ -979,6 +1016,7 @@ class MainActivity : ComponentActivity() {
         playbackLog.trace?.cancel("return_live")
         pauseHandoff?.cancel();pauseHandoff=null
         if(channel==null)return
+        if(channel.id==playing?.id && useUpdatedStream())return
         if(localPlayback&&channel.id==playing?.id){
             seekDraft=null;localPauseTime=null;timeshiftDelayed=false
             if(readingRecording)playProvider(channel,true) else {
@@ -1054,7 +1092,7 @@ class MainActivity : ComponentActivity() {
                 else{val p=archiveSession?.programme?:programme(playing?.id)?:return;seekDraft=if(archiveSession!=null)currentArchivePosition() else (System.currentTimeMillis()-p.start).coerceAtLeast(0)}
             }
             "player-subtitles"->persist(updateTracks=true){it.copy(subtitles=!it.subtitles)}
-            "player-favourite"->playing?.id?.let{id->persist{it.copy(favourites=if(id in it.favourites)it.favourites-id else it.favourites+id)}}
+            "player-favourite"->playing?.id?.let{id->persist{it.requireChannel(id);it.copy(favourites=if(id in it.favourites)it.favourites-id else it.favourites+id)}}
         }
     }
     @Composable private fun ArchiveDialogs(){
@@ -1267,7 +1305,7 @@ class MainActivity : ComponentActivity() {
             replacePlaylists(old,lists)
         };epgRevision++
         if(playing?.id !in data.channels.map{it.id}){cancelRecovery();stopMedia();playing=null}
-        candidate=null;recentOrder.enter(false,data.history);group=BuiltinGroups.ALL;query="";selectedChannel=p.channels.firstOrNull()?.id.orEmpty();panelStack.clear();screen="guide";message=tr("playlist_saved_channels", p.channels.size)
+        candidate=null;recentOrder.enter(false,data.history);group=BuiltinGroups.ALL;query="";selectedChannel=data.playlists.firstOrNull{it.id==p.id}?.channels?.firstOrNull()?.id.orEmpty();panelStack.clear();screen="guide";message=tr("playlist_saved_channels", p.channels.size)
     }}
     private fun deletePlaylist(){work{
         change{replacePlaylists(it,it.playlists.filter{p->p.id!=selectedPlaylist})};epgRevision++
@@ -1613,7 +1651,7 @@ class MainActivity : ComponentActivity() {
         }}
     }
     private fun offsetLabel(minutes:Int):String=if(minutes==0)tr("no_offset")else tr("h_min", if(minutes>0)"+"else"−", kotlin.math.abs(minutes)/60, kotlin.math.abs(minutes)%60)
-    private fun setOffset(minutes:Int){work{change{it.copy(epgOffsets=if(minutes==0)it.epgOffsets-matchTarget else it.epgOffsets+(matchTarget to minutes.coerceIn(-720,720)))};epgRevision++}}
+    private fun setOffset(minutes:Int){work{change{it.requireChannel(matchTarget);it.copy(epgOffsets=if(minutes==0)it.epgOffsets-matchTarget else it.epgOffsets+(matchTarget to minutes.coerceIn(-720,720)))};epgRevision++}}
     @Composable private fun EpgOffsetScreen(){
         val minutes=data.epgOffsets[matchTarget]?:0
         Caption(data.channels.find{it.id==matchTarget}?.name.orEmpty())
@@ -1695,7 +1733,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private suspend fun saveChannelBinding(channelId:String,binding:EpgBinding) {
-        change{it.copy(epgBindings=it.epgBindings+(channelId to binding))}
+        change{it.requireChannel(channelId);it.copy(epgBindings=it.epgBindings+(channelId to binding))}
         val offset=data.epgOffsets[channelId] ?: 0
         val cached=readGuide{
             EpgCache.hasSchedule(repository.readableDatabase,channelId,EpgRetention.cutoff(System.currentTimeMillis()),offset)
@@ -1985,6 +2023,8 @@ class MainActivity : ComponentActivity() {
                 val groupShift by animateDpAsState(mainWidth,tween(T.menuMotionMs),label="group-shift")
                 BoxWithConstraints(Modifier.fillMaxSize().offset(x=guideShift).then(if(overlay)Modifier.clearAndSetSemantics{}else Modifier)){
                     val full=base=="player"
+                    val fullscreenVideo=full && playing!=null
+                    SideEffect { if (::player.isInitialized) playbackDisplayMode.setFullscreen(fullscreenVideo) }
                     val reminderRect=reminderPreviewRect(maxWidth,LocalDensity.current.fontScale,reminders.isNotEmpty())
                     val motion=tween<androidx.compose.ui.unit.Dp>(if(reminderTransition)0 else T.videoMotionMs,easing=FastOutSlowInEasing)
                     val targetX=if(full)0.dp else if(base=="reminders")reminderRect.left else T.safe

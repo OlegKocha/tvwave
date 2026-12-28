@@ -48,7 +48,16 @@ internal class PlaybackLog(private val context: Context) {
         val current = Session()
         session = current
         mutableStatus.value = Status(Phase.RECORDING)
-        writer.launch { write(current) }
+        writer.launch {
+            val resources = launch {
+                try {
+                    PlaybackResources(context).collect(current::event)
+                } catch (_: RuntimeException) {
+                    if (session === current) current.event("resources=unavailable")
+                }
+            }
+            try { write(current) } finally { resources.cancel() }
+        }
     }
     @Synchronized fun stop() {
         val current = session ?: return
@@ -84,7 +93,7 @@ internal class PlaybackLog(private val context: Context) {
             file = ScopedDocument(uri, name)
             val stream = resolver.openOutputStream(uri, "wt") ?: throw IOException("open")
             stream.bufferedWriter().use { out ->
-                out.appendLine("TV Wave playback diagnostics v2")
+                out.appendLine("TV Wave playback diagnostics v3")
                 out.appendLine("version=${BuildConfig.VERSION_NAME} manufacturer=${Build.MANUFACTURER} model=${Build.MODEL} hardware=${Build.HARDWARE} android=${Build.VERSION.RELEASE} sdk=${Build.VERSION.SDK_INT}")
                 out.appendLine("startEpochMs=${System.currentTimeMillis() - (SystemClock.elapsedRealtime()-current.started)}")
                 out.flush()
@@ -101,8 +110,13 @@ internal class PlaybackLog(private val context: Context) {
                     val now = SystemClock.elapsedRealtime()
                     if (now - lastFlush >= 1000) { out.flush(); lastFlush = now }
                 }
-                out.appendLine("+${SystemClock.elapsedRealtime()-current.started}ms end reason=${if(limited) "size-limit" else "stop"} omitted=${current.omitted.get()}")
+                out.write("+${SystemClock.elapsedRealtime()-current.started}ms end reason=${if(limited) "size-limit" else "stop"} omitted=${current.omitted.get()}")
             }
+            // The early publication indexed only the header. Publish again after close
+            // so clients querying OpenableColumns.SIZE send the complete file.
+            if (Build.VERSION.SDK_INT >= 29 && resolver.update(uri, ContentValues().apply {
+                put(MediaStore.MediaColumns.IS_PENDING, 0)
+            }, null, null) != 1) throw IOException("finalize")
         } catch (_: Exception) {
             failed = true
             if (!published) file?.let { runCatching { resolver.delete(it.uri,null,null) } }

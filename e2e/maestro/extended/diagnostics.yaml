@@ -1,0 +1,88 @@
+appId: tv.tvwave.app.debug
+---
+# Seed with TvNavigationTest#seedForMaestro and a playable local fixture.
+- launchApp
+- assertVisible:
+    id: guide-brand
+- pressKey: Remote Dpad Down
+- pressKey: Remote Dpad Up
+- pressKey: Remote Dpad Center
+- extendedWaitUntil:
+    visible: "Смотрим · Тестовый канал 1"
+    timeout: 15000
+- pressKey: back
+- pressKey: back
+- assertVisible:
+    id: main-tv
+    focused: true
+- repeat:
+    times: 3
+    commands:
+      - pressKey: Remote Dpad Down
+- pressKey: Remote Dpad Center
+- assertVisible:
+    id: playlists
+    focused: true
+- repeat:
+    times: 3
+    commands:
+      - pressKey: Remote Dpad Down
+- assertVisible:
+    id: playback
+    focused: true
+- pressKey: Remote Dpad Center
+- repeat:
+    times: 3
+    commands:
+      - pressKey: Remote Dpad Down
+- assertVisible:
+    id: diagnostic-log
+    checked: false
+    focused: true
+- pressKey: Remote Dpad Center
+- assertVisible:
+    id: diagnostic-log
+    checked: true
+- pressKey: back
+- pressKey: back
+- assertVisible:
+    id: main-settings
+    focused: true
+- pressKey: Remote Dpad Right
+- pressKey: Remote Dpad Right
+- assertVisible:
+    id: guide
+    focused: true
+- pressKey: Remote Dpad Down
+- pressKey: Remote Dpad Center
+- extendedWaitUntil:
+    visible: "Смотрим · Тестовый канал 2"
+    timeout: 15000
+- pressKey: back
+- pressKey: back
+- assertVisible:
+    id: main-tv
+    focused: true
+- repeat:
+    times: 3
+    commands:
+      - pressKey: Remote Dpad Down
+- pressKey: Remote Dpad Center
+- assertVisible:
+    id: playback
+    focused: true
+- pressKey: Remote Dpad Center
+- assertVisible:
+    id: diagnostic-log
+    focused: true
+    checked: true
+- pressKey: Remote Dpad Center
+- extendedWaitUntil:
+    visible:
+      id: diagnostic-log
+      enabled: true
+      checked: false
+    timeout: 10000
+- assertNotVisible: 'Не удалось сохранить лог.*'
+- assertNotVisible:
+    id: diagnostic-log-share

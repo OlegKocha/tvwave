@@ -14,25 +14,37 @@ appId: tv.tvwave.app.debug
     visible: "Смотрим · Тестовый канал 1"
     timeout: 15000
 - pressKey: Remote Dpad Center
+# Hold the HUD for Maestro. HudNavigationTest checks the initial focus,
+# single OK, paused/resumed labels and the real 3 s timeout during playback.
+- pressKey: Remote Media Play Pause
 - assertVisible:
     id: player-pause
     focused: true
-- pressKey: Remote Dpad Center
 - assertVisible: "Смотреть"
 - pressKey: Remote Dpad Center
 - extendedWaitUntil:
     notVisible: "Избранное"
     timeout: 10000
+# A single OK on hidden controls must leave the video running. The media
+# toggle must therefore pause it even when Maestro outwaits the visible HUD.
+- pressKey: Remote Dpad Center
+- pressKey: Remote Media Play Pause
+- assertVisible:
+    id: player-pause
+    focused: true
+- assertVisible: "Смотреть"
+- pressKey: back
+- assertNotVisible:
+    id: player-pause
 - pressKey: Remote Dpad Center
 - assertVisible:
     id: player-pause
     focused: true
-- assertVisible: "Пауза"
-- pressKey: Remote Dpad Center
 - assertVisible: "Смотреть"
 - pressKey: Remote Dpad Center
-- assertVisible: "Пауза"
-- pressKey: back
+- extendedWaitUntil:
+    notVisible: "Избранное"
+    timeout: 10000
 - pressKey: back
 - assertVisible:
     id: guide-brand

@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Targeted EPG/portable backup QA; emulator and synthetic data only."""
 from pathlib import Path
+from maestro_checks import emulator
 from scoped_documents import stage_document
 import argparse,subprocess,json,gzip,hashlib,struct
 p=argparse.ArgumentParser();p.add_argument('--output',required=True);p.add_argument('--flow',choices=['all','management','assignment','backup','maintenance','merged-guide'],default='all');a=p.parse_args()
 project=Path(__file__).resolve().parents[1];root=project.parents[2];out=Path(a.output).resolve();out.mkdir(parents=True,exist_ok=True)
-adb=[str(root/'work/android-tools/sdk/platform-tools/adb'),'-s','emulator-5556'];results=[]
+device = emulator()
+adb=[str(root/'work/android-tools/sdk/platform-tools/adb'),'-s',device];results=[]
 def shell(*args):return subprocess.run(adb+list(args),check=True,capture_output=True)
 def native(name,test_class='EpgSettingsTest'):
  shell('shell','am','force-stop','tv.tvwave.app.debug')
@@ -13,7 +15,7 @@ def native(name,test_class='EpgSettingsTest'):
  (out/(name+'.log')).write_bytes(r.stdout+r.stderr);assert b'OK (1 test)' in r.stdout,r.stdout.decode()
  print(name,'PASS',flush=True)
 def flow(name,file=None,env=None):
- cmd=['python3',str(root/'work/qa-emulator/maestro.py'),'test','--device','emulator-5556','--format','JUNIT','--output',str(out/(name+'.xml')),'--test-output-dir',str(out/name)]
+ cmd=['python3',str(root/'work/qa-emulator/maestro.py'),'test','--device',device,'--format','JUNIT','--output',str(out/(name+'.xml')),'--test-output-dir',str(out/name)]
  for k,v in (env or {}).items():cmd+=['-e',k+'='+v]
  cmd+=[str(project/'e2e/maestro'/(file or 'epg-management/'+name+'.yaml'))]
  r=subprocess.run(cmd,capture_output=True,timeout=240);(out/(name+'.log')).write_bytes(r.stdout+r.stderr)

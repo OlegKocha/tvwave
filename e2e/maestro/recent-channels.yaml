@@ -14,10 +14,12 @@ appId: tv.tvwave.app.debug
     visible: "Смотрим · Тестовый канал 1"
     timeout: 15000
 - pressKey: Remote Dpad Center
+# Keep the HUD open across Maestro's wait for the playing video to settle.
+- pressKey: Remote Media Play Pause
 - assertVisible:
     id: player-pause
     focused: true
-- pressKey: Remote Media Play Pause
+- assertVisible: "Смотреть"
 - pressKey: Remote Dpad Down
 - assertVisible:
     id: player-recent
@@ -50,4 +52,5 @@ appId: tv.tvwave.app.debug
 - assertNotVisible:
     id: player-recent
 - pressKey: Remote Dpad Center
+- pressKey: Remote Media Play Pause
 - assertVisible: "Тестовый канал 2"

@@ -1,12 +1,59 @@
 #!/usr/bin/env python3
-"""All maintained Maestro groups, sequentially on emulator-5556 only."""
+"""Sequential regression groups. Set TVWAVE_TEST_AVD to the disposable AVD name."""
+import argparse
+import json
+import os
 from pathlib import Path
-import argparse,subprocess,json
-p=argparse.ArgumentParser();p.add_argument('--output',required=True);p.add_argument('--groups',help='Comma-separated groups to rerun');args=p.parse_args()
-project=Path(__file__).resolve().parents[1];out=Path(args.output).resolve();out.mkdir(parents=True,exist_ok=True);results=[]
-for name,script,options in [('core','run_emulator_tests.py',['--mode','maestro']),('programmes','run_programme_tests.py',[]),('extended','run_extended_tests.py',[]),('network','run_network_tests.py',[]),('epg-management','run_epg_management_tests.py',[]),('playlist-refresh','run_playlist_refresh_tests.py',[]),('remote-reliability','run_remote_reliability.py',['--full-suite']),('menu-rail','run_menu_rail_tests.py',[]),('channel-logos','run_logo_tests.py',[]),('new-features','run_new_feature_tests.py',[])]:
- if args.groups and name not in args.groups.split(','):continue
- with (out/(name+'.log')).open('w') as log:
-  r=subprocess.run(['python3',str(project/'e2e'/script),'--output',str(out/name)]+options,stdout=log,stderr=subprocess.STDOUT,timeout=3600)
- results.append({'group':name,'passed':r.returncode==0});(out/'groups.json').write_text(json.dumps(results,indent=2));print(name,r.returncode,flush=True)
-raise SystemExit(0 if all(r['passed'] for r in results) else 1)
+import subprocess
+import sys
+from maestro_checks import emulator, passed
+
+# Script, options, expected JUnit reports. new-features runs AndroidJUnitRunner.
+groups = {
+    'extended': ('extended_tests', [], 'channels diagnostics epg-mapping export-before-restore files playlists restore search-delete settings'),
+    'core': ('emulator_tests', ['--mode','maestro'], 'appearance backup-export epg-edit-cancel epg-interval epg-roundtrip import-playlist import-playlist-direct player recent-channels reminder-settings search'),
+    'programmes': ('programme_tests', [], 'browser-100 details-100 details-130 details-60 hud-100 hud-130 hud-60 time-navigation-100'),
+    'network': ('network_tests', [], 'epg-receive phone-background phone-background-open phone-cancel phone-cancel-open phone-epg-open phone-expired phone-open phone-renew phone-renew-open phone-return phone-settings-open phone-welcome-open playlist-receive recovery-denied recovery-disconnect recovery-exhausted recovery-fail2 recovery-manual settings-receive welcome-receive'),
+    'epg-management': ('epg_management_tests', [], 'assignment export merged-guide progress refresh-one reorder reorder-ten restore-empty restore-use'),
+    'playlist-refresh': ('playlist_refresh_tests', [], 'automatic epg-all epg-one file http-error invalid-content manual retry'),
+    'remote-reliability': ('remote_reliability', ['--full-suite'], 'burst-0-down burst-0-up burst-1-down burst-1-up burst-2-down burst-2-up keyboard open update wake-focus'),
+    'menu-rail': ('menu_rail_tests', [], 'menu-100 menu-130 menu-60'),
+    'channel-logos': ('logo_tests', [], 'logos'),
+    'new-features': ('new_feature_tests', [], ''),
+    'file-access': ('file_access_tests', [], 'export owned-restore privacy protected restore'),
+}
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--output', type=Path, required=True)
+parser.add_argument('--device', help='Disposable emulator serial')
+parser.add_argument('--groups', help='Comma-separated groups to rerun')
+args = parser.parse_args()
+selected = list(groups) if args.groups is None else [x.strip() for x in args.groups.split(',')]
+if set(selected) - groups.keys() or len(set(selected)) != len(selected):
+    parser.error('Select distinct groups from ' + ', '.join(groups))
+device = emulator(args.device)
+env = dict(os.environ, TVWAVE_MAESTRO_DEVICE=device)
+out = args.output.resolve()
+out.mkdir(parents=True, exist_ok=True)
+results = []
+for name in selected:
+    script, options, reports = groups[name]
+    folder = out / name
+    expected = [folder / (stem + '.xml') for stem in reports.split()]
+    for path in expected:
+        path.unlink(missing_ok=True)
+    if name == 'file-access':
+        options = ['--device', device]
+    cmd = [sys.executable, str(Path(__file__).with_name('run_' + script + '.py')), '--output', str(folder), *options]
+    print(name, 'START', flush=True)
+    with (out / (name + '.log')).open('w') as log:
+        try:
+            code = subprocess.run(cmd, env=env, stdout=log, stderr=subprocess.STDOUT, timeout=3600).returncode
+        except subprocess.TimeoutExpired:
+            code = 124
+    failed = [p.stem for p in expected if not passed(p)]
+    success = code == 0 and not failed
+    results.append(dict(group=name, passed=success, code=code, missing_or_failed=failed))
+    (out / 'groups.json').write_text(json.dumps(results, indent=2))
+    print(name, success, failed, flush=True)
+sys.exit(0 if results and all(r['passed'] for r in results) else 1)
